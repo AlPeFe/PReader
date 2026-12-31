@@ -209,7 +209,7 @@ function HttpAsync.fetch_url(url, redirect_count, headers)
         local location = resp_headers["location"]:gsub("\r$", "")
         local new_url = socket_url.absolute(url, location)
         local new_parsed = socket_url.parse(new_url)
-        if not new_parsed or not new_parsed.scheme then
+        if not new_parsed or not new_parsed.scheme or not new_parsed.host then
             return false, "invalid redirect url"
         end
         -- Block HTTPS -> HTTP protocol downgrade on redirects
@@ -218,11 +218,20 @@ function HttpAsync.fetch_url(url, redirect_count, headers)
         end
         -- Strip sensitive auth/cookie headers on cross-origin redirects
         local next_headers = headers
-        if headers and (new_parsed.host ~= parsed.host or (new_parsed.port or (new_parsed.scheme == "https" and 443 or 80)) ~= port or new_parsed.scheme ~= parsed.scheme) then
+        local same_host = new_parsed.host:lower() == parsed.host:lower()
+        local new_port = new_parsed.port or (new_parsed.scheme == "https" and 443 or 80)
+        if headers and (not same_host or new_port ~= port or new_parsed.scheme ~= parsed.scheme) then
             next_headers = {}
             for k, v in pairs(headers) do
                 local kl = type(k) == "string" and k:lower() or ""
-                if kl ~= "authorization" and kl ~= "authentication" and kl ~= "cookie" and kl ~= "x-api-key" and kl ~= "x-auth-key" then
+                if kl ~= "authorization"
+                    and kl ~= "authentication"
+                    and kl ~= "cookie"
+                    and kl ~= "proxy-authorization"
+                    and kl ~= "x-api-key"
+                    and kl ~= "x-auth-key"
+                    and kl ~= "cf-access-client-secret"
+                    and kl ~= "cf-access-client-id" then
                     next_headers[k] = v
                 end
             end

@@ -12,6 +12,9 @@ local SENSITIVE_HEADERS = {
     ["set-cookie"] = true,
     ["x-auth-token"] = true,
     ["api-key"] = true,
+    ["cf-access-client-id"] = true,
+    ["cf-access-client-secret"] = true,
+    ["cf-access-jwt-assertion"] = true,
 }
 
 local function escapePattern(s)
@@ -55,6 +58,8 @@ function Redact.redactString(text, secrets)
     out = Redact.redactUrl(out)
     -- Redact inline header-like patterns (case-insensitive)
     out = out:gsub("([Xx]%-[Aa][Pp][Ii]%-[Kk][Ee][Yy]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
+    out = out:gsub("([Cc][Ff]%-[Aa][Cc][Cc][Ee][Ss][Ss]%-[Cc][Ll][Ii][Ee][Nn][Tt]%-[Ss][Ee][Cc][Rr][Ee][Tt]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
+    out = out:gsub("([Cc][Ff]%-[Aa][Cc][Cc][Ee][Ss][Ss]%-[Cc][Ll][Ii][Ee][Nn][Tt]%-[Ii][Dd]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
     out = out:gsub("([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]%s*[:=]%s*)([Bb][Aa][Ss][Ii][Cc]%s+[^%s,;\"']+)", "%1[REDACTED]")
     out = out:gsub("([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]%s*[:=]%s*)([Bb][Ee][Aa][Rr][Ee][Rr]%s+[^%s,;\"']+)", "%1[REDACTED]")
     out = out:gsub("([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]%s*[:=]%s*)([^%s,;\"']+)", "%1[REDACTED]")
@@ -74,7 +79,8 @@ function Redact.redactRequest(req)
     local safe = {}
     for k, v in pairs(req) do
         local kl = type(k) == "string" and k:lower() or ""
-        if kl == "password" or kl == "user" or kl == "api_key" or kl == "token" then
+        if kl == "password" or kl == "user" or kl == "api_key" or kl == "token"
+            or kl == "cf_access_client_id" or kl == "cf_access_client_secret" then
             safe[k] = "[REDACTED]"
         elseif kl == "headers" and type(v) == "table" then
             safe[k] = Redact.redactHeaders(v)

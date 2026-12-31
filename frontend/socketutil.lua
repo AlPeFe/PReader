@@ -284,6 +284,8 @@ function socketutil.redact_headers(headers)
         ["set-cookie"] = true,
         ["x-api-key"] = true,
         ["x-auth-key"] = true,
+        ["cf-access-client-secret"] = true,
+        ["cf-access-client-id"] = true,
     }
     local safe_headers = {}
     for key, value in pairs(headers) do
@@ -305,6 +307,8 @@ function socketutil.redact_request(request)
         ["password"] = true,
         ["user"] = true,
         ["api_key"] = true,
+        ["cf_access_client_secret"] = true,
+        ["cf_access_client_id"] = true,
     }
     local safe_request = {}
     for key, value in pairs(request) do

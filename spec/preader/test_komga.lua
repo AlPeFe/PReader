@@ -465,6 +465,31 @@ test("luajit -bl passes on EVERY .lua file in komga.koplugin", function()
     assertTrue(count >= 25, "Expected >= 25 plugin Lua files, found " .. tostring(count))
 end)
 
+test("All internal plugin require() calls are strictly at top-level (PluginLoader package.path safety)", function()
+    local internal_prefixes = { "api/", "common/", "domain/", "storage/", "ui/browser", "ui/chapter_picker", "ui/grid_menu", "ui/list_menu", "ui/queue_dialog", "ui/settings_menu" }
+    local p = io.popen("find " .. shellQuote(plugin_root) .. " -name '*.lua' | sort")
+    for path in p:lines() do
+        local fh = assert(io.open(path, "r"))
+        local line_no = 0
+        for line in fh:lines() do
+            line_no = line_no + 1
+            -- Indented require(...) means inside a function/block rather than top-level!
+            local indent, mod = line:match("^(%s+)local%s+.-=%s*require%s*%(%s*[\"']([^\"']+)[\"']%s*%)")
+            if not mod then
+                indent, mod = line:match("^(%s+)require%s*%(%s*[\"']([^\"']+)[\"']%s*%)")
+            end
+            if indent and #indent > 0 and mod then
+                for _, pref in ipairs(internal_prefixes) do
+                    assertFalse(mod:sub(1, #pref) == pref,
+                        string.format("Lazy internal require(%q) at %s:%d", mod, path, line_no))
+                end
+            end
+        end
+        fh:close()
+    end
+    p:close()
+end)
+
 --------------------------------------------------------------------------------
 -- 2. Security Tests: PathUtil, Redact, URL Encoding, TLS Defaults, Sandboxed Store
 --------------------------------------------------------------------------------
@@ -715,7 +740,7 @@ local API_KEY = nil
 
 test("Basic Auth auto-generates API key via POST /api/v2/users/me/api-keys and ping succeeds", function()
     local tmp_client = KomgaClient.new{ base_url = BASE_URL, sleep_fn = function() end }
-    local key, err = tmp_client:generateApiKey("admin", "supersecretpass", "PReader E2E")
+    local key, err = tmp_client:generateApiKey("admin", "demo-local-only", "PReader E2E")
     assertTrue(key ~= nil, "generateApiKey failed: " .. tostring(err))
     API_KEY = key
 
@@ -1014,6 +1039,355 @@ test("CoverCache: bounded LRU eviction, lastModified hit/miss, traversal rejecti
     assertFalse(fileExists(p1), "p1 must be deleted on clear()")
     assertFalse(fileExists(p3), "p3 must be deleted on clear()")
     assertEq(cc:getStats().count, 0)
+end)
+
+--------------------------------------------------------------------------------
+-- 5. v2.0 Killer Features: Subscriptions, Continue Reading, Multi-Server + CF Access, Speed/ETA & Storage Guardrail
+--------------------------------------------------------------------------------
+print("\n[5] v2.0 Super-Plugin E2E & Unit Tests")
+
+test("Multi-Server Profiles: save, 1-tap switch (Home LAN <-> Remote HTTPS), persist, and delete", function()
+    local mem_store_data = {}
+    local mock_store = {
+        readSetting = function(_, k) return mem_store_data[k] end,
+        saveSetting = function(_, k, v) mem_store_data[k] = v end,
+        flush = function() end,
+    }
+    local s = Settings.open{ store = mock_store }
+
+    -- Configure & save Home LAN profile
+    s:set("server_url", "http://192.168.1.50:25600")
+    s:set("api_key", "lan-key-1111")
+    s:set("allow_insecure_tls", true)
+    s:set("cf_access_client_id", "")
+    s:set("cf_access_client_secret", "")
+    local ok1 = s:saveProfile("Home LAN")
+    assertTrue(ok1)
+    assertEq(s:getActiveProfileName(), "Home LAN")
+
+    -- Configure & save Remote HTTPS profile with Cloudflare Zero Trust Access headers
+    s:set("server_url", "https://komga.example.com")
+    s:set("api_key", "remote-key-9999")
+    s:set("allow_insecure_tls", false)
+    s:set("cf_access_client_id", "cf-id-abc123.access")
+    s:set("cf_access_client_secret", "cf-secret-xyz987654")
+    local ok2 = s:saveProfile("Remote HTTPS")
+    assertTrue(ok2)
+    assertEq(s:getActiveProfileName(), "Remote HTTPS")
+    s:save()
+
+    -- Verify reload preserves profiles
+    local s2 = Settings.open{ store = mock_store }
+    assertEq(#s2:getProfiles(), 2)
+    assertEq(s2:getActiveProfileName(), "Remote HTTPS")
+
+    -- 1-tap switch to Home LAN
+    local sw1, p1 = s2:switchProfile("Home LAN")
+    assertTrue(sw1)
+    assertEq(p1.name, "Home LAN")
+    assertEq(s2:get("server_url"), "http://192.168.1.50:25600")
+    assertEq(s2:get("api_key"), "lan-key-1111")
+    assertEq(s2:get("allow_insecure_tls"), true)
+    assertEq(s2:get("cf_access_client_secret"), "")
+
+    -- 1-tap switch back to Remote HTTPS
+    local sw2 = s2:switchProfile("Remote HTTPS")
+    assertTrue(sw2)
+    assertEq(s2:get("server_url"), "https://komga.example.com")
+    assertEq(s2:get("allow_insecure_tls"), false)
+    assertEq(s2:get("cf_access_client_id"), "cf-id-abc123.access")
+    assertEq(s2:get("cf_access_client_secret"), "cf-secret-xyz987654")
+
+    -- Unknown profile fails cleanly
+    local sw_bad = s2:switchProfile("Nonexistent")
+    assertFalse(sw_bad)
+
+    -- Delete profiles
+    assertTrue(s2:deleteProfile("Home LAN"))
+    assertEq(#s2:getProfiles(), 1)
+    assertTrue(s2:deleteProfile("Remote HTTPS"))
+    assertEq(#s2:getProfiles(), 0)
+    assertEq(s2:getActiveProfileName(), "")
+end)
+
+test("Cloudflare Zero Trust Access headers: live HTTP enforcement + 100% redaction in logs", function()
+    local cf_id = "cf-client-id-001.access"
+    local cf_secret = "cf-super-secret-token-998877"
+
+    -- Unit redaction check for CF-Access headers, inline strings, request dumps, and error truncation
+    local red_h = Redact.redactHeaders({
+        ["CF-Access-Client-Id"] = cf_id,
+        ["CF-Access-Client-Secret"] = cf_secret,
+        ["cf-access-jwt-assertion"] = "eyJhbGciOiJSUzI1NiJ9.secret",
+        ["Accept"] = "application/json",
+    })
+    assertEq(red_h["CF-Access-Client-Id"], "[REDACTED]")
+    assertEq(red_h["CF-Access-Client-Secret"], "[REDACTED]")
+    assertEq(red_h["cf-access-jwt-assertion"], "[REDACTED]")
+    assertEq(red_h["Accept"], "application/json")
+
+    local red_str = Redact.redactString("Failed CF-Access-Client-Secret: " .. cf_secret .. " CF-Access-Client-Id=" .. cf_id)
+    assertFalse(red_str:find(cf_secret, 1, true), "CF-Access-Client-Secret leaked in redactString")
+    assertFalse(red_str:find(cf_id, 1, true), "CF-Access-Client-Id leaked in redactString")
+
+    local red_req = Redact.redactRequest({
+        url = "https://komga.example/api/v1/series",
+        cf_access_client_id = cf_id,
+        cf_access_client_secret = cf_secret,
+        headers = { ["CF-Access-Client-Secret"] = cf_secret },
+    })
+    assertEq(red_req.cf_access_client_id, "[REDACTED]")
+    assertEq(red_req.cf_access_client_secret, "[REDACTED]")
+    assertEq(red_req.headers["CF-Access-Client-Secret"], "[REDACTED]")
+
+    -- Enable Cloudflare Access enforcement on live mock server
+    local en_res, en_err = client:requestJson(BASE_URL .. "/__mock/cf_access", {
+        method = "POST",
+        body = { client_id = cf_id, client_secret = cf_secret },
+        no_retry = true,
+    })
+    assertTrue(en_res and en_res.enabled == true, "Failed to enable mock CF Access: " .. tostring(en_err))
+
+    -- Client WITHOUT CF Access headers must get 403!
+    local ok_no_cf, err_no_cf = client:ping()
+    assertFalse(ok_no_cf, "Client without CF Access headers must be rejected with 403")
+    assertTrue(tostring(err_no_cf):find("403", 1, true) ~= nil, "Expected HTTP 403, got: " .. tostring(err_no_cf))
+
+    -- Client WITH CF Access headers succeeds on live server!
+    local cf_client = KomgaClient.new{
+        base_url = BASE_URL,
+        api_key = API_KEY,
+        cf_access_client_id = cf_id,
+        cf_access_client_secret = cf_secret,
+        sleep_fn = function() end,
+    }
+    local ok_cf, user_cf = cf_client:ping()
+    assertTrue(ok_cf, "CF Access client ping must succeed: " .. tostring(user_cf))
+    assertEq(user_cf.email, "reader@komga.local")
+
+    local mock_stats = cf_client:requestJson(BASE_URL .. "/__mock/stats", { no_retry = true })
+    assertEq(mock_stats.last_headers["cf-access-client-id"], cf_id)
+    assertEq(mock_stats.last_headers["cf-access-client-secret"], cf_secret)
+
+    -- Client error truncation scrubs CF secret even if transport echoes it
+    local leak_err = Redact.truncateError("CF failed with " .. cf_secret, 120, cf_client:_secrets())
+    assertFalse(leak_err:find(cf_secret, 1, true), "CF secret must be scrubbed by client:_secrets()")
+
+    -- Disable CF Access enforcement for subsequent tests
+    local dis_res = cf_client:requestJson(BASE_URL .. "/__mock/cf_access", {
+        method = "POST",
+        body = { client_id = "", client_secret = "" },
+        no_retry = true,
+    })
+    assertTrue(dis_res and dis_res.enabled == false)
+end)
+
+test("Download Speed (MB/s), ETA formatting & Low-Storage Guardrail", function()
+    assertEq(DownloadQueue.formatSpeed(4.1 * 1024 * 1024), "4.1 MB/s")
+    assertEq(DownloadQueue.formatSpeed(512 * 1024), "0.5 MB/s")
+    assertEq(DownloadQueue.formatSpeed(42 * 1024), "42 KB/s")
+    assertEq(DownloadQueue.formatSpeed(0), "0.0 MB/s")
+
+    assertEq(DownloadQueue.formatEta(100), "1m 40s")
+    assertEq(DownloadQueue.formatEta(45), "45s")
+    assertEq(DownloadQueue.formatEta(3900), "1h 05m")
+    assertEq(DownloadQueue.formatEta(nil), "--")
+
+    local m = DownloadQueue.computeTransferMetrics(68 * 1024 * 1024, 100 * 1024 * 1024, 16.585)
+    assertEq(m.pct, 68)
+    assertEq(m.speed_text, "4.1 MB/s")
+
+    local line = DownloadQueue.formatProgressLine({
+        series_title = "Berserk",
+        current_index = 14,
+        total_items = 87,
+        pct = 68,
+        speed_bps = 4.1 * 1024 * 1024,
+        eta_sec = 100,
+    })
+    assertEq(line, "[Berserk] Ch 14/87 — 68% — 4.1 MB/s — ETA 1m 40s")
+
+    -- Real filesystem check (1 MB min should pass on /tmp)
+    local ok_real, avail_real, err_real = DownloadQueue.checkAvailableSpace(dl_root, 1)
+    assertTrue(ok_real, "Real disk space check failed: " .. tostring(err_real))
+    assertTrue(avail_real == nil or avail_real >= 1, "Expected >= 1 MB available")
+
+    -- Deterministic low-storage rejection (< 100 MB)
+    local ok_low, avail_low, err_low = DownloadQueue.checkAvailableSpace(dl_root, 100, {
+        free_bytes_fn = function() return 42 * 1024 * 1024 end,
+    })
+    assertFalse(ok_low, "42 MB free must be blocked when min_mb=100")
+    assertEq(avail_low, 42)
+    assertTrue(err_low:find("42.0 MB", 1, true) ~= nil, "Unexpected low storage error: " .. tostring(err_low))
+
+    -- Deterministic sufficient-storage pass (>= 100 MB)
+    local ok_hi, avail_hi = DownloadQueue.checkAvailableSpace(dl_root, 100, {
+        free_bytes_fn = function() return 256 * 1024 * 1024 end,
+    })
+    assertTrue(ok_hi)
+    assertEq(avail_hi, 256)
+end)
+
+test("KILLER UX v2.0: Series Subscriptions lifecycle + live syncAllSubscriptions() + auto-Wi-Fi-off + storage guardrail", function()
+    -- Subscribe to Berserk & Akira, verify persistence & survival across clearMetadata()
+    assertTrue(cache:subscribeSeries("ser-berserk", all_series_map["ser-berserk"]))
+    assertTrue(cache:subscribeSeries("ser-akira", all_series_map["ser-akira"]))
+    cache:flush()
+
+    assertTrue(cache:isSubscribed("ser-berserk"))
+    assertTrue(cache:isSubscribed("ser-akira"))
+    assertFalse(cache:isSubscribed("ser-corrupt"))
+    local sub_ids = cache:getSubscribedSeriesIds()
+    assertEq(#sub_ids, 2)
+    assertEq(sub_ids[1], "ser-akira")
+    assertEq(sub_ids[2], "ser-berserk")
+
+    -- Verify subscriptions persist across CacheStore reload
+    local reloaded = CacheStore.open{ path = cache_path }
+    assertTrue(reloaded:isSubscribed("ser-berserk"))
+    assertTrue(reloaded:isSubscribed("ser-akira"))
+    assertEq(#reloaded:getSubscribedSeriesIds(), 2)
+
+    -- Publish 2 brand-new unread chapters on the live mock server!
+    local add1, e1 = client:requestJson(BASE_URL .. "/__mock/add_chapter", {
+        method = "POST",
+        body = { id = "b-ber-6", seriesId = "ser-berserk", number = "18", sort = 18, title = "Eclipse Dawn" },
+        no_retry = true,
+    })
+    assertTrue(add1 and add1.id == "b-ber-6", "Failed to publish b-ber-6: " .. tostring(e1))
+
+    local add2, e2 = client:requestJson(BASE_URL .. "/__mock/add_chapter", {
+        method = "POST",
+        body = { id = "b-aki-4", seriesId = "ser-akira", number = "4", sort = 4, title = "Volume 4 Awakening" },
+        no_retry = true,
+    })
+    assertTrue(add2 and add2.id == "b-aki-4", "Failed to publish b-aki-4: " .. tostring(e2))
+
+    -- Low-storage guardrail MUST block syncAllSubscriptions when disk is below min_free_space_mb!
+    local low_q = DownloadQueue.new{
+        client = client,
+        cache = cache,
+        settings = settings,
+        download_dir = dl_root,
+        free_bytes_fn = function() return 10 * 1024 * 1024 end, -- only 10 MB free!
+    }
+    local blocked_res, blocked_err, blocked_meta = low_q:syncAllSubscriptions({ min_free_mb = 100 })
+    assertEq(blocked_res, nil, "Low-storage guardrail must block syncAllSubscriptions")
+    assertTrue(blocked_meta and blocked_meta.low_storage == true)
+    assertTrue(tostring(blocked_err):find("Low storage", 1, true) ~= nil)
+
+    -- Now run real syncAllSubscriptions() across BOTH subscribed series with live speed/ETA + auto-Wi-Fi-off!
+    local sub_wifi_off = 0
+    local fake_time = 1000.0
+    local seen_metrics = nil
+    local bridge_for_sync = ReaderBridge.new{
+        client = client,
+        cache = cache,
+        queue = queue,
+        settings = settings,
+        sync_engine = sync_engine,
+    }
+    local sync_q = DownloadQueue.new{
+        client = client,
+        cache = cache,
+        cover_cache = cover_cache,
+        sync_engine = sync_engine,
+        reader_bridge = bridge_for_sync,
+        settings = settings,
+        download_dir = dl_root,
+        clock_fn = function()
+            fake_time = fake_time + 0.25
+            return fake_time
+        end,
+        free_bytes_fn = function() return 2048 * 1024 * 1024 end,
+        on_wifi_disable = function() sub_wifi_off = sub_wifi_off + 1 end,
+    }
+
+    local sync_res, sync_err = sync_q:syncAllSubscriptions({
+        callbacks = {
+            on_progress = function(_item, _bytes, _total, metrics)
+                seen_metrics = metrics
+            end,
+        },
+    })
+    assertTrue(sync_res ~= nil, "syncAllSubscriptions failed: " .. tostring(sync_err))
+    assertEq(sync_res.subscribed, 2)
+    assertEq(sync_res.synced, 2)
+    assertEq(sync_res.failed, 0)
+    assertEq(sync_res.added, 2, "Only the 2 brand-new unread chapters should be downloaded")
+    assertTrue(sync_res.run_stats ~= nil and sync_res.run_stats.done == 2)
+    assertEq(sub_wifi_off, 1, "Auto-Wi-Fi-off must fire after subscription sync batch finishes")
+    assertTrue(fileExists(dl_root .. "/Berserk/0018.cbz"), "New Berserk ch18 must be downloaded")
+    assertTrue(fileExists(dl_root .. "/Akira/0004.cbz"), "New Akira ch4 must be downloaded")
+    assertTrue(seen_metrics ~= nil and type(seen_metrics.speed_text) == "string" and seen_metrics.line:find("Ch ", 1, true) ~= nil,
+        "Live transfer metrics must be emitted during batch download")
+
+    -- Unsubscribe Akira & verify
+    assertTrue(cache:unsubscribeSeries("ser-akira"))
+    assertFalse(cache:isSubscribed("ser-akira"))
+    assertTrue(cache:isSubscribed("ser-berserk"))
+    assertEq(#cache:getSubscribedSeriesIds(), 1)
+
+    -- Verify subscriptions survive clearMetadata()!
+    cache:clearMetadata()
+    assertTrue(cache:isSubscribed("ser-berserk"), "Subscriptions must survive clearMetadata()")
+end)
+
+test("Smart Continue Reading Hero: 100% offline resume, offline next-chapter auto-advance, and online fallback", function()
+    local cr_bridge = ReaderBridge.new{
+        client = client,
+        cache = cache,
+        queue = queue,
+        settings = settings,
+        sync_engine = sync_engine,
+    }
+
+    -- Re-record Berserk series & books (after clearMetadata above)
+    local b_page = client:getBooksForSeries("ser-berserk")
+    cache:recordSeries(all_series_map["ser-berserk"])
+    cache:recordBooks(KomgaParse.applySeriesContext(b_page.items, all_series_map["ser-berserk"]), true)
+
+    -- Case 1: OFFLINE resume of most recently read in-progress downloaded chapter (b-ber-2)
+    cache:updateBookProgress("b-ber-2", 25, false, 2000000000)
+    cache:flush()
+    local c1 = cr_bridge:resolveContinueReading(false)
+    assertTrue(c1 ~= nil, "Expected offline Continue Reading candidate")
+    assertEq(c1.mode, "resume")
+    assertEq(c1.book.id, "b-ber-2")
+    assertTrue(c1.is_downloaded and fileExists(c1.local_path))
+    local h1 = ReaderBridge.formatContinueReadingHero(c1)
+    assertEq(h1.title, "Continue Reading: Berserk #2")
+    assertEq(h1.badge, "p.25/40")
+
+    -- Case 2: OFFLINE auto-advance to next downloaded chapter when most recent chapter is completed!
+    -- Mark b-ber-2 completed (at newer timestamp) while b-ber-3 is downloaded locally
+    cache:updateBookProgress("b-ber-2", 40, true, 2000000100)
+    cache:updateBookProgress("b-ber-3", 0, false, 0)
+    cache:flush()
+    local c2 = cr_bridge:resolveContinueReading(false)
+    assertTrue(c2 ~= nil, "Expected offline next-chapter Continue Reading candidate")
+    assertEq(c2.mode, "next_chapter")
+    assertEq(c2.book.id, "b-ber-3")
+    assertTrue(c2.is_downloaded and fileExists(c2.local_path))
+    local h2 = ReaderBridge.formatContinueReadingHero(c2)
+    assertEq(h2.title, "Up Next: Berserk #3")
+    assertEq(h2.badge, "Offline Ready")
+
+    -- Case 3: ONLINE fallback when local cache is completely empty (resolves from live Komga server!)
+    local fresh_cache = CacheStore.open{ path = TEST_TMP .. "/empty_cr_cache.lua" }
+    local online_bridge = ReaderBridge.new{
+        client = client,
+        cache = fresh_cache,
+        settings = settings,
+    }
+    -- Offline on empty cache -> nil
+    assertEq(online_bridge:resolveContinueReading(false), nil)
+    -- Online on empty cache -> fetches live In Progress / On Deck from mock server!
+    local c3 = online_bridge:resolveContinueReading(true)
+    assertTrue(c3 ~= nil, "Expected online Continue Reading candidate from mock server")
+    assertEq(c3.online, true)
+    assertEq(c3.is_downloaded, false)
+    assertTrue(c3.mode == "download_resume" or c3.mode == "download_next")
 end)
 
 --------------------------------------------------------------------------------

@@ -28,6 +28,18 @@ local ReaderManga = InputContainer:extend{
         balanced = _("Balanced"),
         strong = _("Strong"),
     },
+    CONTRAST_PRESETS = { "off", "subtle", "crisp", "deep_ink" },
+    CONTRAST_LABELS = {
+        off = _("Off"),
+        subtle = _("Subtle"),
+        crisp = _("Crisp"),
+        deep_ink = _("Deep Ink"),
+    },
+    SPREAD_MODES = { "split", "rotate" },
+    SPREAD_MODE_LABELS = {
+        split = _("Split in Portrait"),
+        rotate = _("Auto-rotate to Landscape"),
+    },
     SATURATION_PRESETS = { 1.0, 1.15, 1.28, 1.40, 1.55 },
 }
 
@@ -57,6 +69,24 @@ function ReaderManga:onDispatcherRegisterActions()
         title = _("Cycle Kaleido 3 anti-rainbow screentone filter"),
         paging = true,
     })
+    Dispatcher:registerAction("preader_cycle_manga_contrast", {
+        category = "none",
+        event = "CycleMangaContrast",
+        title = _("Cycle Manga Black/White LUT contrast"),
+        paging = true,
+    })
+    Dispatcher:registerAction("preader_toggle_smart_margin_crop", {
+        category = "none",
+        event = "ToggleSmartMarginCrop",
+        title = _("Toggle Fast FFI Smart Margin Auto-Crop"),
+        paging = true,
+    })
+    Dispatcher:registerAction("preader_toggle_spread_mode", {
+        category = "none",
+        event = "ToggleSpreadMode",
+        title = _("Toggle wide spread mode (Portrait split / Landscape auto-rotate)"),
+        paging = true,
+    })
 end
 
 function ReaderManga:onReadSettings(config)
@@ -69,8 +99,15 @@ function ReaderManga:onReadSettings(config)
     else
         split_spreads = G_reader_settings:isTrue("manga_split_spreads")
     end
+    local spread_mode = config:readSetting("manga_spread_mode")
+        or G_reader_settings:readSetting("manga_spread_mode")
+        or "split"
+    if not self.SPREAD_MODE_LABELS[spread_mode] then
+        spread_mode = "split"
+    end
     if self.ui.paging then
         self.ui.paging.manga_split_spreads = split_spreads
+        self.ui.paging.manga_spread_mode = spread_mode
     end
 end
 
@@ -79,6 +116,7 @@ function ReaderManga:onSaveSettings()
         self.ui.doc_settings:saveSetting("manga_mode", self.manga_mode)
         if self.ui.paging then
             self.ui.doc_settings:saveSetting("manga_split_spreads", self.ui.paging.manga_split_spreads and true or false)
+            self.ui.doc_settings:saveSetting("manga_spread_mode", self.ui.paging.manga_spread_mode or "split")
         end
     end
 end
@@ -216,6 +254,79 @@ function ReaderManga:onCycleDerainbowMode()
     return true
 end
 
+function ReaderManga:getMangaContrastPreset()
+    local preset = G_reader_settings:readSetting("preader_manga_contrast_preset")
+        or KaleidoManga.DEFAULT_CONTRAST_PRESET
+    if not self.CONTRAST_LABELS[preset] then
+        preset = KaleidoManga.DEFAULT_CONTRAST_PRESET
+    end
+    return preset
+end
+
+function ReaderManga:setMangaContrastPreset(preset)
+    if not self.CONTRAST_LABELS[preset] then
+        preset = KaleidoManga.DEFAULT_CONTRAST_PRESET
+    end
+    G_reader_settings:saveSetting("preader_manga_contrast_preset", preset)
+    self:_invalidateAndRedraw()
+    Notification:notify(T(_("Manga Contrast LUT: %1"), self.CONTRAST_LABELS[preset]))
+end
+
+function ReaderManga:onCycleMangaContrast()
+    local current = self:getMangaContrastPreset()
+    local next_preset = self.CONTRAST_PRESETS[1]
+    for i, p in ipairs(self.CONTRAST_PRESETS) do
+        if p == current then
+            next_preset = self.CONTRAST_PRESETS[(i % #self.CONTRAST_PRESETS) + 1]
+            break
+        end
+    end
+    self:setMangaContrastPreset(next_preset)
+    return true
+end
+
+function ReaderManga:onToggleSmartMarginCrop(toggle)
+    if toggle == nil then
+        toggle = not G_reader_settings:isTrue("preader_smart_margin_crop")
+    end
+    toggle = toggle and true or false
+    G_reader_settings:saveSetting("preader_smart_margin_crop", toggle)
+    self.ui:handleEvent(Event:new("ReZoom"))
+    self:_invalidateAndRedraw()
+    Notification:notify(toggle and _("Smart Margin Auto-Crop (Fast FFI): ON") or _("Smart Margin Auto-Crop (Fast FFI): OFF"))
+    return true
+end
+
+function ReaderManga:getSpreadMode()
+    local mode = (self.ui.paging and self.ui.paging.manga_spread_mode)
+        or G_reader_settings:readSetting("manga_spread_mode")
+        or "split"
+    if not self.SPREAD_MODE_LABELS[mode] then
+        mode = "split"
+    end
+    return mode
+end
+
+function ReaderManga:setSpreadMode(mode)
+    if not self.SPREAD_MODE_LABELS[mode] then
+        mode = "split"
+    end
+    G_reader_settings:saveSetting("manga_spread_mode", mode)
+    if self.ui.doc_settings then
+        self.ui.doc_settings:saveSetting("manga_spread_mode", mode)
+    end
+    if self.ui.paging and self.ui.paging.setMangaSpreadMode then
+        self.ui.paging:setMangaSpreadMode(mode)
+    end
+    Notification:notify(T(_("Wide spread mode: %1"), self.SPREAD_MODE_LABELS[mode]))
+end
+
+function ReaderManga:onToggleSpreadMode()
+    local next_mode = (self:getSpreadMode() == "split") and "rotate" or "split"
+    self:setSpreadMode(next_mode)
+    return true
+end
+
 function ReaderManga:getSaturationBoost()
     return G_reader_settings:readSetting("preader_kaleido_saturation_boost")
         or KaleidoManga.DEFAULT_SATURATION_BOOST
@@ -237,6 +348,46 @@ function ReaderManga:_buildDerainbowSubmenu()
             end,
             callback = function()
                 self:setDerainbowMode(mode)
+            end,
+            keep_menu_open = true,
+        })
+    end
+    return items
+end
+
+function ReaderManga:_buildContrastSubmenu()
+    local items = {}
+    for _, preset in ipairs(self.CONTRAST_PRESETS) do
+        local label = (preset == KaleidoManga.DEFAULT_CONTRAST_PRESET)
+            and (self.CONTRAST_LABELS[preset] .. " (" .. _("Default") .. ")")
+            or self.CONTRAST_LABELS[preset]
+        table.insert(items, {
+            text = label,
+            checked_func = function()
+                return self:getMangaContrastPreset() == preset
+            end,
+            callback = function()
+                self:setMangaContrastPreset(preset)
+            end,
+            keep_menu_open = true,
+        })
+    end
+    return items
+end
+
+function ReaderManga:_buildSpreadModeSubmenu()
+    local items = {}
+    for _, mode in ipairs(self.SPREAD_MODES) do
+        local label = (mode == "split")
+            and _("Split wide spreads in Portrait (Default)")
+            or _("Auto-rotate wide spreads to Landscape")
+        table.insert(items, {
+            text = label,
+            checked_func = function()
+                return self:getSpreadMode() == mode
+            end,
+            callback = function()
+                self:setSpreadMode(mode)
             end,
             keep_menu_open = true,
         })
@@ -290,10 +441,20 @@ function ReaderManga:addToMainMenu(menu_items)
             keep_menu_open = true,
         },
         {
+            text_func = function()
+                return T(_("Wide spread mode: %1"), self.SPREAD_MODE_LABELS[self:getSpreadMode()])
+            end,
+            enabled_func = function()
+                return self.ui.paging and self.ui.paging.manga_split_spreads
+            end,
+            sub_item_table = self:_buildSpreadModeSubmenu(),
+        },
+        {
             text = _("View full spread (current page)"),
             enabled_func = function()
                 return self.ui.paging
                     and self.ui.paging.manga_split_spreads
+                    and self:getSpreadMode() == "split"
                     and self.ui.paging:isPageDoubleSpread(self.ui.paging.current_page)
             end,
             checked_func = function()
@@ -305,6 +466,34 @@ function ReaderManga:addToMainMenu(menu_items)
                     self.ui.paging:toggleFullSpreadForCurrentPage()
                 end
             end,
+        },
+        {
+            text = _("Show spread half indicator (1/2 \u{25C0})"),
+            enabled_func = function()
+                return self.ui.paging
+                    and self.ui.paging.manga_split_spreads
+                    and self:getSpreadMode() == "split"
+            end,
+            checked_func = function()
+                return G_reader_settings:nilOrTrue("preader_spread_indicator")
+            end,
+            callback = function()
+                local next_val = not G_reader_settings:nilOrTrue("preader_spread_indicator")
+                G_reader_settings:saveSetting("preader_spread_indicator", next_val)
+                UIManager:setDirty(self.view.dialog, "partial")
+            end,
+            keep_menu_open = true,
+            separator = true,
+        },
+        {
+            text = _("Smart Margin Auto-Crop (Fast FFI)"),
+            checked_func = function()
+                return G_reader_settings:isTrue("preader_smart_margin_crop")
+            end,
+            callback = function()
+                self:onToggleSmartMarginCrop()
+            end,
+            keep_menu_open = true,
             separator = true,
         },
         {
@@ -321,6 +510,17 @@ function ReaderManga:addToMainMenu(menu_items)
                 self:_invalidateAndRedraw()
             end,
             keep_menu_open = true,
+        },
+        {
+            text_func = function()
+                return T(_("Manga Contrast LUT: %1"), self.CONTRAST_LABELS[self:getMangaContrastPreset()])
+            end,
+            enabled_func = function()
+                return is_color_device
+                    and G_reader_settings:nilOrTrue("preader_kaleido_smart_mode")
+                    and G_reader_settings:nilOrTrue("preader_kaleido_compact_bw")
+            end,
+            sub_item_table = self:_buildContrastSubmenu(),
         },
         {
             text_func = function()

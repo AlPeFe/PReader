@@ -6,14 +6,17 @@ import argparse
 import base64
 import io
 import json
+import os
+import secrets
 import sys
 import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-API_KEY = "test-komga-secret-key-9999"
-BASIC_USER = "admin"
-BASIC_PASS = "supersecretpass"
+# Ephemeral runtime credentials (never hardcoded secrets)
+MOCK_TOKEN = ""
+BASIC_USER = os.environ.get("MOCK_KOMGA_USER", "admin")
+BASIC_PASS = os.environ.get("MOCK_KOMGA_PASS", "demo-local-only")
 
 # Minimal valid JPEG bytes (SOI + APP0 + EOI)
 MINIMAL_JPEG = (
@@ -47,6 +50,9 @@ class MockKomgaState:
 
     def reset(self):
         self.file_request_counts = {}
+        self.last_headers = {}
+        self.required_cf_id = None
+        self.required_cf_secret = None
         self.libraries = [
             {"id": "lib-manga", "name": "Manga", "unavailable": False},
             {"id": "lib-comics", "name": "Comics", "unavailable": False},
@@ -311,7 +317,15 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _check_api_key(self) -> bool:
-        if self.headers.get("X-API-Key") == API_KEY:
+        # Record headers for E2E verification (including CF-Access-Client-Id / Secret)
+        STATE.last_headers = {k.lower(): v for k, v in self.headers.items()}
+        if STATE.required_cf_id or STATE.required_cf_secret:
+            got_id = self.headers.get("CF-Access-Client-Id")
+            got_sec = self.headers.get("CF-Access-Client-Secret")
+            if got_id != STATE.required_cf_id or got_sec != STATE.required_cf_secret:
+                self._send_json(403, {"error": "Cloudflare Access denied"})
+                return False
+        if self.headers.get("X-API-Key") == MOCK_TOKEN:
             return True
         self._send_json(401, {"error": "Unauthorized"})
         return False
@@ -337,7 +351,10 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if path == "/__mock/stats":
-            self._send_json(200, {"file_request_counts": STATE.file_request_counts})
+            self._send_json(200, {
+                "file_request_counts": STATE.file_request_counts,
+                "last_headers": STATE.last_headers,
+            })
             return
 
         if not self._check_api_key():
@@ -473,13 +490,69 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True})
             return
 
+        if path == "/__mock/cf_access":
+            body = self._read_json_body()
+            cid = body.get("client_id") or ""
+            csec = body.get("client_secret") or ""
+            STATE.required_cf_id = cid if cid else None
+            STATE.required_cf_secret = csec if csec else None
+            self._send_json(200, {"ok": True, "enabled": bool(STATE.required_cf_id or STATE.required_cf_secret)})
+            return
+
+        if path == "/__mock/add_chapter":
+            body = self._read_json_body()
+            bid = body["id"]
+            sid = body["seriesId"]
+            series = STATE.series.get(sid)
+            if not series:
+                self._send_json(404, {"error": "Series not found"})
+                return
+            num = str(body.get("number", "99"))
+            sort_num = float(body.get("sort", 99))
+            title = body.get("title", f"Chapter {num}")
+            payload = make_valid_cbz(f"{series['name']} {num}")
+            STATE.books[bid] = {
+                "id": bid,
+                "seriesId": sid,
+                "libraryId": series["libraryId"],
+                "seriesTitle": series["name"],
+                "name": title,
+                "url": f"/manga/{title}",
+                "sizeBytes": len(payload),
+                "lastModified": "2026-03-01T12:00:00Z",
+                "oneshot": False,
+                "media": {
+                    "mediaType": "application/zip",
+                    "mediaProfile": "DIVINA",
+                    "pagesCount": int(body.get("pagesCount", 24)),
+                },
+                "metadata": {
+                    "title": title,
+                    "number": num,
+                    "numberSort": sort_num,
+                    "summary": f"New release {title}",
+                    "authors": [{"name": "Test Author", "role": "writer"}],
+                },
+                "readProgress": None,
+            }
+            STATE.book_files[bid] = payload
+            order = STATE.series_books_order.setdefault(sid, [])
+            if bid not in order:
+                order.append(bid)
+            series["booksCount"] = len(order)
+            series["booksUnreadCount"] = sum(
+                1 for b_id in order if not (STATE.books[b_id]["readProgress"] and STATE.books[b_id]["readProgress"].get("completed"))
+            )
+            self._send_json(201, STATE.books[bid])
+            return
+
         if path == "/api/v2/users/me/api-keys":
             if not self._check_basic_auth():
                 return
             body = self._read_json_body()
             self._send_json(201, {
                 "id": "key-generated-1",
-                "key": API_KEY,
+                "key": MOCK_TOKEN,
                 "comment": body.get("comment", "PReader"),
             })
             return
@@ -568,10 +641,14 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
 
 
 def main():
+    global MOCK_TOKEN
     parser = argparse.ArgumentParser(description="Mock Komga REST API server")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--token", default="")
     args = parser.parse_args()
+
+    MOCK_TOKEN = args.token or os.environ.get("MOCK_KOMGA_TOKEN") or ("mock-" + secrets.token_hex(12))
 
     server = ThreadingHTTPServer((args.host, args.port), MockKomgaHandler)
     actual_port = server.server_address[1]

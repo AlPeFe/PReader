@@ -12,6 +12,10 @@ Settings.DEFAULTS = {
     api_key = "",
     allow_insecure_tls = false,       -- Strict TLS verify="peer" by default!
     ca_bundle_path = "",              -- Empty = auto-detect data/ca-bundle.crt -> system CA bundle
+    cf_access_client_id = "",         -- Optional Cloudflare Zero Trust Access Client ID
+    cf_access_client_secret = "",     -- Optional Cloudflare Zero Trust Access Client Secret
+    server_profiles = {},             -- Saved multi-server profiles (e.g. Home LAN + Remote HTTPS)
+    active_profile = "",              -- Name of currently selected server profile (or "")
     block_timeout = 15,               -- Per-read stall timeout (seconds)
     total_timeout = -1,               -- Uncapped total download duration (large CBZ support)
 
@@ -21,6 +25,7 @@ Settings.DEFAULTS = {
     download_to_series_subfolder = true,
     filename_template = "{number}",
     default_next_n = 10,
+    min_free_space_mb = 100,          -- Low-storage pre-flight guardrail in MB (0 = off)
     auto_disable_wifi_after_batch = false,
 
     -- Reader & Sync
@@ -46,12 +51,43 @@ Settings.DEFAULTS = {
     writers_only_authors = false,
 }
 
+local function deepCopy(val)
+    if type(val) ~= "table" then return val end
+    local copy = {}
+    for k, v in pairs(val) do
+        copy[k] = deepCopy(v)
+    end
+    return copy
+end
+
 local function copyDefaults()
     local t = {}
     for k, v in pairs(Settings.DEFAULTS) do
-        t[k] = v
+        t[k] = deepCopy(v)
     end
     return t
+end
+
+local PROFILE_FIELDS = {
+    "server_url",
+    "api_key",
+    "allow_insecure_tls",
+    "ca_bundle_path",
+    "cf_access_client_id",
+    "cf_access_client_secret",
+}
+
+local function sanitizeProfile(name, src)
+    src = type(src) == "table" and src or {}
+    return {
+        name = tostring(name):gsub("^%s+", ""):gsub("%s+$", ""),
+        server_url = type(src.server_url) == "string" and src.server_url or "https://",
+        api_key = type(src.api_key) == "string" and src.api_key or "",
+        allow_insecure_tls = src.allow_insecure_tls == true,
+        ca_bundle_path = type(src.ca_bundle_path) == "string" and src.ca_bundle_path or "",
+        cf_access_client_id = type(src.cf_access_client_id) == "string" and src.cf_access_client_id or "",
+        cf_access_client_secret = type(src.cf_access_client_secret) == "string" and src.cf_access_client_secret or "",
+    }
 end
 
 -- Simple memory/LuaSettings wrapper. In KOReader, uses LuaSettings:open(<settingsDir>/komga.lua).
@@ -89,9 +125,9 @@ function Settings:reload()
         for k, default_val in pairs(Settings.DEFAULTS) do
             local v = self.store:readSetting(k)
             if v ~= nil then
-                self.data[k] = v
+                self.data[k] = deepCopy(v)
             else
-                self.data[k] = default_val
+                self.data[k] = deepCopy(default_val)
             end
         end
     end
@@ -141,6 +177,96 @@ function Settings:isConfigured()
         return false
     end
     return key ~= ""
+end
+
+function Settings:getProfiles()
+    local raw = self:get("server_profiles", {})
+    if type(raw) ~= "table" then return {} end
+    local out = {}
+    for _, p in ipairs(raw) do
+        if type(p) == "table" and type(p.name) == "string" and p.name ~= "" then
+            out[#out + 1] = sanitizeProfile(p.name, p)
+        end
+    end
+    return out
+end
+
+function Settings:getActiveProfileName()
+    local name = self:get("active_profile", "")
+    return type(name) == "string" and name or ""
+end
+
+-- Save or update a named server profile. If `profile_data` is nil, snapshots active connection settings.
+function Settings:saveProfile(name, profile_data)
+    if type(name) ~= "string" then return false, "profile name required" end
+    local clean_name = name:gsub("^%s+", ""):gsub("%s+$", "")
+    if clean_name == "" then return false, "profile name required" end
+
+    local source = profile_data
+    if type(source) ~= "table" then
+        source = {}
+        for _, field in ipairs(PROFILE_FIELDS) do
+            source[field] = self:get(field)
+        end
+    end
+    local entry = sanitizeProfile(clean_name, source)
+
+    local profiles = self:getProfiles()
+    local replaced = false
+    for i, p in ipairs(profiles) do
+        if p.name == clean_name then
+            profiles[i] = entry
+            replaced = true
+            break
+        end
+    end
+    if not replaced then
+        profiles[#profiles + 1] = entry
+    end
+
+    self:set("server_profiles", profiles)
+    if profile_data == nil or self:getActiveProfileName() == clean_name then
+        self:set("active_profile", clean_name)
+    end
+    return true, entry
+end
+
+-- 1-tap switch to a saved server profile by name.
+function Settings:switchProfile(name)
+    if type(name) ~= "string" or name == "" then
+        return false, "profile name required"
+    end
+    local profiles = self:getProfiles()
+    for _, p in ipairs(profiles) do
+        if p.name == name then
+            for _, field in ipairs(PROFILE_FIELDS) do
+                self:set(field, p[field])
+            end
+            self:set("active_profile", p.name)
+            return true, p
+        end
+    end
+    return false, "profile not found"
+end
+
+function Settings:deleteProfile(name)
+    if type(name) ~= "string" or name == "" then return false end
+    local profiles = self:getProfiles()
+    local kept = {}
+    local removed = false
+    for _, p in ipairs(profiles) do
+        if p.name == name then
+            removed = true
+        else
+            kept[#kept + 1] = p
+        end
+    end
+    if not removed then return false end
+    self:set("server_profiles", kept)
+    if self:getActiveProfileName() == name then
+        self:set("active_profile", "")
+    end
+    return true
 end
 
 function Settings:getEffectiveDownloadDir()

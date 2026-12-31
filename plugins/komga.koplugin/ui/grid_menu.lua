@@ -157,8 +157,19 @@ function KomgaGridItem:init()
         end
 
         -- Build crisp badges
-        local check_badge = is_selected and createBadge("✓", {
-            font_size = 14,
+        local check_badge, check_w = nil, 0
+        if is_selected then
+            check_badge, check_w = createBadge("✓", {
+                font_size = 14,
+                square = true,
+                bold = true,
+                bg = Blitbuffer.COLOR_BLACK,
+                fg = Blitbuffer.COLOR_WHITE,
+            })
+        end
+
+        local sub_badge = entry.subscribed and createBadge("★", {
+            font_size = 13,
             square = true,
             bold = true,
             bg = Blitbuffer.COLOR_BLACK,
@@ -183,6 +194,11 @@ function KomgaGridItem:init()
             })
         end
 
+        local prog_ratio = tonumber(entry.progress_ratio)
+        local dl_ratio = tonumber(entry.download_ratio)
+        local show_bar = (prog_ratio ~= nil and prog_ratio > 0) or (dl_ratio ~= nil and dl_ratio > 0)
+        local bar_h = show_bar and math.max(4, Screen:scaleBySize(5)) or 0
+
         local orig_paintTo = cover_widget.paintTo
         cover_widget.paintTo = function(this, canvas, x, y)
             orig_paintTo(this, canvas, x, y)
@@ -194,22 +210,50 @@ function KomgaGridItem:init()
             canvas:paintRect(x, y, border_thick, cover_h, bc)
             canvas:paintRect(x + cover_w - border_thick, y, border_thick, cover_h, bc)
 
+            -- Crisp visual completion & download progress bar along bottom edge of cover tile
+            if show_bar then
+                local inner_w = math.max(0, cover_w - border_thick * 2)
+                local bar_x = x + border_thick
+                local bar_y = y + cover_h - border_thick - bar_h
+                canvas:paintRect(bar_x, bar_y - bw, inner_w, bw, Blitbuffer.COLOR_GRAY)
+                canvas:paintRect(bar_x, bar_y, inner_w, bar_h, Blitbuffer.COLOR_WHITE)
+                if dl_ratio and dl_ratio > 0 then
+                    local dl_fill = math.min(inner_w, math.floor(inner_w * math.min(1, dl_ratio) + 0.5))
+                    if dl_fill > 0 then
+                        canvas:paintRect(bar_x, bar_y, dl_fill, bar_h, Blitbuffer.COLOR_GRAY_9 or Blitbuffer.COLOR_GRAY)
+                    end
+                end
+                if prog_ratio and prog_ratio > 0 then
+                    local pr_fill = math.min(inner_w, math.floor(inner_w * math.min(1, prog_ratio) + 0.5))
+                    if pr_fill > 0 then
+                        canvas:paintRect(bar_x, bar_y, pr_fill, bar_h, Blitbuffer.COLOR_BLACK)
+                    end
+                end
+            end
+
             local m = GRID_LAYOUT.badge_margin
             if check_badge then
                 check_badge:paintTo(canvas, x + m, y + m)
+            end
+            if sub_badge then
+                local sub_x = check_badge and (x + m + check_w + math.max(2, Screen:scaleBySize(2))) or (x + m)
+                sub_badge:paintTo(canvas, sub_x, y + m)
             end
             if dl_badge then
                 dl_badge:paintTo(canvas, x + cover_w - dl_w - m, y + m)
             end
             if status_badge then
-                status_badge:paintTo(canvas, x + cover_w - st_w - m, y + cover_h - st_h - m)
+                status_badge:paintTo(canvas, x + cover_w - st_w - m, y + cover_h - st_h - m - bar_h)
             end
         end
     else
+        local prefix = entry.subscribed and "★ " or ""
         if is_selected then
-            title_text = "[✓] " .. title_text
+            title_text = "[✓] " .. prefix .. title_text
         elseif menu and menu.select_mode then
-            title_text = "[ ] " .. title_text
+            title_text = "[ ] " .. prefix .. title_text
+        elseif prefix ~= "" then
+            title_text = prefix .. title_text
         end
     end
 

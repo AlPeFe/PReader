@@ -255,6 +255,14 @@ function ReaderView:paintTo(bb, x, y)
     end
     -- paint top left corner indicator
     self.flipping:paintTo(bb, x, y)
+    -- paint PReader double-page spread half indicator badge (e.g. "1/2 ◀" / "2/2 ▶")
+    if self.ui.paging and not self.page_scroll and self.ui.paging.getSpreadIndicatorText
+            and G_reader_settings:nilOrTrue("preader_spread_indicator") then
+        local spread_text = self.ui.paging:getSpreadIndicatorText()
+        if spread_text then
+            self:drawSpreadIndicator(bb, x, y, spread_text)
+        end
+    end
     -- paint view modules
     for _, m in pairs(self.view_modules) do
         m:paintTo(bb, x, y)
@@ -940,15 +948,41 @@ function ReaderView:restoreViewContext(ctx)
     return false
 end
 
-function ReaderView:onSetRotationMode(mode)
+function ReaderView:drawSpreadIndicator(bb, x, y, text)
+    if self._spread_indicator_text ~= text then
+        if self._spread_indicator_widget then
+            self._spread_indicator_widget:free()
+        end
+        self._spread_indicator_text = text
+        self._spread_indicator_widget = TextWidget:new{
+            text = text,
+            face = Font:getFace("smallinfofont", 14),
+            padding = 0,
+        }
+    end
+    local widget = self._spread_indicator_widget
+    if not widget then return end
+    local pad_x = Screen:scaleBySize(6)
+    local pad_y = Screen:scaleBySize(3)
+    local margin = Screen:scaleBySize(8)
+    local box_w = widget:getWidth() + pad_x * 2
+    local box_h = widget:getHeight() + pad_y * 2
+    local bx = math.max(x, x + self.dimen.w - box_w - margin)
+    local by = y + margin
+    bb:paintRect(bx, by, box_w, box_h, Blitbuffer.COLOR_WHITE)
+    bb:paintBorder(bx, by, box_w, box_h, 1, Blitbuffer.COLOR_BLACK, 0)
+    widget:paintTo(bb, bx + pad_x, by + pad_y)
+end
+
+function ReaderView:onSetRotationMode(mode, no_notification)
     local old_mode = Screen:getRotationMode()
     if mode ~= nil and mode ~= old_mode then
         Screen:setRotationMode(mode)
-        self:rotate(mode, old_mode)
+        self:rotate(mode, old_mode, no_notification)
     end
 end
 
-function ReaderView:rotate(mode, old_mode)
+function ReaderView:rotate(mode, old_mode, no_notification)
         -- NOTE: We cannot rely on getScreenMode, as it actually checks the screen dimensions, instead of the rotation mode.
         --       (i.e., it returns how the screen *looks* like, not how it's oriented relative to its native layout).
         --       This would horribly break if you started in Portrait (both rotation and visually),
@@ -967,7 +1001,9 @@ function ReaderView:rotate(mode, old_mode)
         self.ui:onScreenResize(new_screen_size)
         self.ui:handleEvent(Event:new("InitScrollPageStates"))
     end
-    Notification:notify(T(_("Rotation mode set to: %1"), optionsutil:getOptionText("SetRotationMode", mode)))
+    if not no_notification then
+        Notification:notify(T(_("Rotation mode set to: %1"), optionsutil:getOptionText("SetRotationMode", mode)))
+    end
 end
 
 function ReaderView:onSetDimensions(dimensions)
@@ -1001,6 +1037,8 @@ In combination with zoom to fit page, page height, content height, content or co
     self.page_scroll = page_scroll
     if not page_scroll then
         self.document.configurable.page_scroll = 0
+    elseif self.ui.paging and self.ui.paging._updateSpreadAutoRotation then
+        self.ui.paging:_updateSpreadAutoRotation()
     end
     self:recalculate()
     self.ui:handleEvent(Event:new("InitScrollPageStates"))
@@ -1270,7 +1308,8 @@ function ReaderView:onSaveSettings()
     end
     -- Don't etch the current rotation in stone when sticky rotation is enabled
     if G_reader_settings:nilOrFalse("lock_rotation") then
-        self.document.configurable.rotation_mode = Screen:getRotationMode() -- will be saved by ReaderConfig
+        local saved_rot = (self.ui.paging and self.ui.paging._spread_auto_rotated_from) or Screen:getRotationMode()
+        self.document.configurable.rotation_mode = saved_rot -- will be saved by ReaderConfig
     end
     self.ui.doc_settings:saveSetting("inverse_reading_order", self.inverse_reading_order)
     self.ui.doc_settings:saveSetting("invert_ui_layout", self.invert_ui_layout)
@@ -1309,6 +1348,11 @@ end
 function ReaderView:onCloseWidget()
     -- Stop any pending HintPage event
     UIManager:unschedule(self.emitHintPageEvent)
+    if self._spread_indicator_widget then
+        self._spread_indicator_widget:free()
+        self._spread_indicator_widget = nil
+        self._spread_indicator_text = nil
+    end
     --- @fixme: The awful readerhighlight_spec test *relies* on this pointer being left dangling...
     if not self.ui._testsuite then
         self.emitHintPageEvent = nil

@@ -38,10 +38,12 @@ local ReaderPaging = InputContainer:extend{
     bookmark_flipping_mode = false,
     flip_steps = {0, 1, 2, 5, 10, 20, 50, 100},
 
-    -- PReader auto double-page spread split state
+    -- PReader auto double-page spread split / auto-rotate state
     manga_split_spreads = false,
+    manga_spread_mode = "split", -- "split" (portrait halves) or "rotate" (auto-rotate to landscape)
     _spread_half = 1,
     _full_spread_override_page = nil,
+    _spread_auto_rotated_from = nil,
 }
 
 function ReaderPaging:init()
@@ -172,6 +174,18 @@ function ReaderPaging:getSpreadHalf()
     return self._spread_half or 1
 end
 
+function ReaderPaging:isWideSpreadPage(pageno, page_w, page_h)
+    if not pageno or pageno < 1 or pageno > self.number_of_pages then
+        return false
+    end
+    if not page_w or not page_h then
+        local dim = self.ui.document:getNativePageDimensions(pageno)
+        if not dim then return false end
+        page_w, page_h = dim.w, dim.h
+    end
+    return KaleidoManga.isWideSpreadPage(page_w, page_h)
+end
+
 function ReaderPaging:isPageDoubleSpread(pageno, page_w, page_h, screen_w, screen_h)
     if not pageno or pageno < 1 or pageno > self.number_of_pages then
         return false
@@ -193,6 +207,9 @@ function ReaderPaging:shouldSplitSpreadPage(pageno, page_w, page_h, screen_w, sc
     if not self.manga_split_spreads then
         return false
     end
+    if self.manga_spread_mode == "rotate" then
+        return false
+    end
     if self.view and self.view.page_scroll then
         return false
     end
@@ -209,6 +226,54 @@ function ReaderPaging:shouldSplitSpreadPage(pageno, page_w, page_h, screen_w, sc
     return self:isPageDoubleSpread(pageno, page_w, page_h, screen_w, screen_h)
 end
 
+function ReaderPaging:shouldAutoRotateSpreadPage(pageno, page_w, page_h)
+    if not self.manga_split_spreads or self.manga_spread_mode ~= "rotate" then
+        return false
+    end
+    if self.view and self.view.page_scroll then
+        return false
+    end
+    if self.page_flipping_mode or self.bookmark_flipping_mode then
+        return false
+    end
+    local cfg = self.ui and self.ui.document and self.ui.document.configurable
+    if cfg and cfg.text_wrap == 1 then
+        return false
+    end
+    return self:isWideSpreadPage(pageno, page_w, page_h)
+end
+
+function ReaderPaging:_updateSpreadAutoRotation(pageno)
+    if self._in_spread_auto_rotate then
+        return
+    end
+    if not self.view or not self.view.onSetRotationMode or not Screen or not Screen.getRotationMode then
+        return
+    end
+    local target_page = pageno or self.current_page
+    local want_rotate = self:shouldAutoRotateSpreadPage(target_page)
+    local curr_rot = Screen:getRotationMode()
+    if curr_rot == nil then
+        return
+    end
+    self._in_spread_auto_rotate = true
+    if want_rotate then
+        -- Only auto-rotate when currently in Portrait (even LinuxFB rotation constants)
+        if bit.band(curr_rot, 1) == 0 then
+            self._spread_auto_rotated_from = curr_rot
+            local landscape_rot = Screen.DEVICE_ROTATED_CLOCKWISE or 1
+            self.view:onSetRotationMode(landscape_rot, true)
+        end
+    elseif self._spread_auto_rotated_from ~= nil then
+        local restore_rot = self._spread_auto_rotated_from
+        self._spread_auto_rotated_from = nil
+        if curr_rot ~= restore_rot then
+            self.view:onSetRotationMode(restore_rot, true)
+        end
+    end
+    self._in_spread_auto_rotate = nil
+end
+
 function ReaderPaging:isActiveSpreadSplit(pageno)
     local mode = self.zoom_mode or (self.view and self.view.zoom_mode)
     if mode ~= "page" and mode ~= "content" then
@@ -217,10 +282,30 @@ function ReaderPaging:isActiveSpreadSplit(pageno)
     return self:shouldSplitSpreadPage(pageno or self.current_page)
 end
 
+function ReaderPaging:getSpreadIndicatorText(pageno)
+    if not self:isActiveSpreadSplit(pageno or self.current_page) then
+        return nil
+    end
+    return KaleidoManga.formatSpreadIndicator(self:getSpreadHalf(), self:isSpreadRTL())
+end
+
 function ReaderPaging:setMangaSplitSpreads(enabled)
     self.manga_split_spreads = enabled and true or false
     self._spread_half = 1
     self._full_spread_override_page = nil
+    self:_updateSpreadAutoRotation(self.current_page)
+    self.ui:handleEvent(Event:new("ReZoom"))
+    UIManager:setDirty(self.view.dialog, "partial")
+end
+
+function ReaderPaging:setMangaSpreadMode(mode)
+    if mode ~= "split" and mode ~= "rotate" then
+        mode = "split"
+    end
+    self.manga_spread_mode = mode
+    self._spread_half = 1
+    self._full_spread_override_page = nil
+    self:_updateSpreadAutoRotation(self.current_page)
     self.ui:handleEvent(Event:new("ReZoom"))
     UIManager:setDirty(self.view.dialog, "partial")
 end
@@ -236,6 +321,16 @@ function ReaderPaging:toggleFullSpreadForCurrentPage()
     UIManager:setDirty(self.view.dialog, "partial")
 end
 
+function ReaderPaging:onCloseWidget()
+    if self._spread_auto_rotated_from ~= nil and Screen and Screen.getRotationMode and Screen.setRotationMode then
+        local restore_rot = self._spread_auto_rotated_from
+        self._spread_auto_rotated_from = nil
+        if Screen:getRotationMode() ~= restore_rot then
+            Screen:setRotationMode(restore_rot)
+        end
+    end
+end
+
 function ReaderPaging:onReadSettings(config)
     self.page_positions = config:readSetting("page_positions") or {}
     if config:has("manga_split_spreads") then
@@ -245,8 +340,16 @@ function ReaderPaging:onReadSettings(config)
     else
         self.manga_split_spreads = G_reader_settings:isTrue("manga_split_spreads")
     end
+    local spread_mode = config:readSetting("manga_spread_mode")
+        or G_reader_settings:readSetting("manga_spread_mode")
+        or "split"
+    if spread_mode ~= "split" and spread_mode ~= "rotate" then
+        spread_mode = "split"
+    end
+    self.manga_spread_mode = spread_mode
     self._spread_half = 1
     self._full_spread_override_page = nil
+    self._spread_auto_rotated_from = nil
     self:_gotoPage(config:readSetting("last_page") or 1)
     self.flipping_zoom_mode = config:readSetting("flipping_zoom_mode") or "page"
     self.flipping_scroll_mode = config:isTrue("flipping_scroll_mode")
@@ -259,6 +362,7 @@ function ReaderPaging:onSaveSettings()
     self.ui.doc_settings:saveSetting("percent_finished", self.view.footer.percent_finished)
     self.ui.doc_settings:saveSetting("flipping_zoom_mode", self.flipping_zoom_mode)
     self.ui.doc_settings:saveSetting("flipping_scroll_mode", self.flipping_scroll_mode)
+    self.ui.doc_settings:saveSetting("manga_spread_mode", self.manga_spread_mode)
 end
 
 function ReaderPaging:getLastProgress()
@@ -639,6 +743,8 @@ function ReaderPaging:onPageUpdate(new_page_no, orig_mode)
     self.current_page = new_page_no
     if self.view.page_scroll and orig_mode ~= "scrolling" then
         self.ui:handleEvent(Event:new("InitScrollPageStates", orig_mode))
+    elseif not self.view.page_scroll then
+        self:_updateSpreadAutoRotation(new_page_no)
     end
 end
 

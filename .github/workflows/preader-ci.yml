@@ -21,6 +21,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y luajit lua-socket lua-sec python3
 
+      - name: Validate Kobo POSIX Shell Scripts
+        run: sh -n platform/kobo/koreader.sh platform/kobo/preader.sh
+
+      - name: Validate Packaging Script Syntax & Integrity Self-Test
+        run: |
+          python3 -m py_compile tools/build-kobo-clara-colour.py
+          python3 tools/build-kobo-clara-colour.py --verify-only --repo .
+
       - name: Run Core Security Regression Tests
         run: luajit spec/preader/test_core_security.lua .
 

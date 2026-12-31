@@ -270,14 +270,87 @@ function Document:getPageDimensions(pageno, zoom, rotation)
     return self:transformRect(native_rect, zoom, rotation)
 end
 
+function Document:getSmartCropBBox(pageno)
+    local native_size = self:getNativePageDimensions(pageno)
+    local full_bbox = {
+        x0 = 0,
+        y0 = 0,
+        x1 = native_size.w,
+        y1 = native_size.h,
+    }
+    if not self._document or native_size.w <= 0 or native_size.h <= 0 then
+        return full_bbox
+    end
+    local hash = "preader_smartcrop|" .. tostring(self.file) .. "|" .. tostring(self.mod_time or 0) .. "|" .. pageno
+    local cached = DocCache:check(hash)
+    if cached and cached.bbox then
+        return cached.bbox
+    end
+
+    -- Render a lightweight ~256px max-dim 8bpp grayscale probe (~64KB RAM, <2ms total)
+    local max_dim = math.max(native_size.w, native_size.h)
+    local probe_zoom = math.min(1.0, 256 / max_dim)
+    local pw = math.max(1, math.floor(native_size.w * probe_zoom + 0.5))
+    local ph = math.max(1, math.floor(native_size.h * probe_zoom + 0.5))
+
+    local detected_bbox = full_bbox
+    local probe_bb = nil
+    local page = nil
+    local ok, err = pcall(function()
+        local dc = DrawContext.new()
+        dc:setZoom(probe_zoom)
+        probe_bb = Blitbuffer.new(pw, ph, Blitbuffer.TYPE_BB8)
+        page = self._document:openPage(pageno)
+        page:draw(dc, probe_bb, 0, 0, self.render_mode or 0)
+        page:close()
+        page = nil
+
+        local pad = math.max(2, math.floor(math.min(pw, ph) * 0.008))
+        local box = KaleidoManga.detectContentBBox(probe_bb, {
+            step = 2,
+            padding = pad,
+        })
+        probe_bb:free()
+        probe_bb = nil
+
+        if box and box.cropped and box.w > 0 and box.h > 0 then
+            local inv_x = native_size.w / pw
+            local inv_y = native_size.h / ph
+            local x0 = math.max(0, math.floor(box.x0 * inv_x))
+            local y0 = math.max(0, math.floor(box.y0 * inv_y))
+            local x1 = math.min(native_size.w, math.ceil(box.x1 * inv_x))
+            local y1 = math.min(native_size.h, math.ceil(box.y1 * inv_y))
+            if x1 > x0 and y1 > y0 then
+                detected_bbox = { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }
+            end
+        end
+    end)
+    if page and page.close then
+        pcall(page.close, page)
+    end
+    if probe_bb and probe_bb.free then
+        pcall(probe_bb.free, probe_bb)
+    end
+    if not ok then
+        logger.warn("Document:getSmartCropBBox failed:", err)
+    end
+
+    DocCache:insert(hash, CacheItem:new{ bbox = detected_bbox, size = 160 })
+    return detected_bbox
+end
+
 function Document:getPageBBox(pageno)
     local bbox = self.bbox[pageno] -- exact
     if bbox ~= nil then
         return bbox
-    else
-        local oddEven = Math.oddEven(pageno)
-        bbox = self.bbox[oddEven] -- odd/even
     end
+    if G_reader_settings and G_reader_settings:isTrue("preader_smart_margin_crop")
+            and self.info and self.info.has_pages and not self.is_djvu
+            and not (self.configurable and self.configurable.text_wrap == 1) then
+        return self:getSmartCropBBox(pageno)
+    end
+    local oddEven = Math.oddEven(pageno)
+    bbox = self.bbox[oddEven] -- odd/even
     if bbox ~= nil then -- last used up to this page
         return bbox
     else
@@ -298,7 +371,15 @@ end
 This method returns pagesize if bbox is corrupted
 --]]
 function Document:getUsedBBoxDimensions(pageno, zoom, rotation)
-    local bbox = self:getPageBBox(pageno)
+    local bbox
+    if not self.bbox[pageno]
+            and G_reader_settings and G_reader_settings:isTrue("preader_smart_margin_crop")
+            and self.info and self.info.has_pages and not self.is_djvu
+            and not (self.configurable and self.configurable.text_wrap == 1) then
+        bbox = self:getSmartCropBBox(pageno)
+    else
+        bbox = self:getPageBBox(pageno)
+    end
     -- clipping page bbox
     if bbox.x0 < 0 then bbox.x0 = 0 end
     if bbox.y0 < 0 then bbox.y0 = 0 end
@@ -431,6 +512,7 @@ function Document:_applyKaleidoMangaPipeline(tile)
 
     local compact_bw = not G_reader_settings or G_reader_settings:nilOrTrue("preader_kaleido_compact_bw")
     local derainbow_mode = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_derainbow_mode")) or "balanced"
+    local contrast_preset = (G_reader_settings and G_reader_settings:readSetting("preader_manga_contrast_preset")) or KaleidoManga.DEFAULT_CONTRAST_PRESET
     local sat_boost = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_saturation_boost")) or KaleidoManga.DEFAULT_SATURATION_BOOST
 
     if not meta.is_colored then
@@ -447,11 +529,32 @@ function Document:_applyKaleidoMangaPipeline(tile)
         elseif bb_type == Blitbuffer.TYPE_BB8 and dr_strength > 0 then
             KaleidoManga.derainbowBB8InPlace(tile.bb, dr_strength)
         end
+        if contrast_preset and contrast_preset ~= "off" then
+            local cur_type = tile.bb.getType and tile.bb:getType()
+            if cur_type == Blitbuffer.TYPE_BB8 then
+                KaleidoManga.enhanceMangaContrastBB8(tile.bb, contrast_preset)
+            end
+        end
     else
         if sat_boost and math.abs(sat_boost - 1.0) >= 0.005 then
             KaleidoManga.boostColorSaturation(tile.bb, sat_boost, is_bgr)
         end
     end
+end
+
+function Document:isPageCached(pageno, zoom, rotation, gamma, saturation)
+    if not self.file or not self.render_mode or not zoom then
+        return false
+    end
+    local hash = self:getFullPageHash(pageno, zoom, rotation, gamma, saturation)
+    local tile = DocCache:check(hash, TileCacheItem)
+    if not tile then
+        return false
+    end
+    if self.tile_cache_validity_ts then
+        return tile.created_ts ~= nil and tile.created_ts >= self.tile_cache_validity_ts
+    end
+    return true
 end
 
 function Document:getLastDrawnKaleidoMeta()
@@ -494,7 +597,7 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
         DocCache:memoryPressureCheck()
     end
 
-    if hinting then
+    if hinting and not self._hint_burst_active then
         CanvasContext:enableCPUCores(2)
     end
 
@@ -516,7 +619,7 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
             if not rect then
                 logger.warn("No render region was specified, we won't render the page at all!")
                 -- no rect specified, abort
-                if hinting then
+                if hinting and not self._hint_burst_active then
                     CanvasContext:enableCPUCores(1)
                 end
                 return
@@ -595,7 +698,7 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
     tile.size = KaleidoManga.getBBByteSize(tile.bb) + 512
     DocCache:insert(hash, tile)
 
-    if hinting then
+    if hinting and not self._hint_burst_active then
         CanvasContext:enableCPUCores(1)
     end
     return tile

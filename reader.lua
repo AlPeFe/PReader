@@ -82,7 +82,11 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
         preader_kaleido_saturation_boost = 1.28,
         preader_kaleido_ghost_busting = true,
         preader_kaleido_compact_bw = true,
+        preader_manga_contrast_preset = "crisp",
+        preader_smart_margin_crop = false,
+        preader_spread_indicator = true,
         manga_split_spreads = true,
+        manga_spread_mode = "split",
     }
     for k, v in pairs(preader_init_defaults) do
         if G_reader_settings:hasNot(k) then
@@ -90,6 +94,20 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
         end
     end
     G_reader_settings:saveSetting("preader_defaults_applied", true)
+    G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
+elseif G_reader_settings:hasNot("preader_v2_defaults_applied") then
+    local preader_v2_defaults = {
+        preader_manga_contrast_preset = "crisp",
+        preader_smart_margin_crop = false,
+        preader_spread_indicator = true,
+        manga_spread_mode = "split",
+    }
+    for k, v in pairs(preader_v2_defaults) do
+        if G_reader_settings:hasNot(k) then
+            G_reader_settings:saveSetting(k, v)
+        end
+    end
+    G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
 end
 
 local device_id = G_reader_settings:readSetting("device_id")

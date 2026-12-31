@@ -68,6 +68,200 @@ local function getFileSize(path)
     return sz
 end
 
+local function shellQuote(s)
+    return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
+local function defaultClock()
+    local ok, socket = pcall(require, "socket")
+    if ok and socket and socket.gettime then
+        return socket.gettime()
+    end
+    return os.time()
+end
+
+-- Format transfer rate cleanly (e.g., "4.1 MB/s", "0.5 MB/s", "420 KB/s").
+function DownloadQueue.formatSpeed(bytes_per_sec)
+    local bps = tonumber(bytes_per_sec) or 0
+    if bps <= 0 or bps ~= bps or bps == math.huge then
+        return "0.0 MB/s"
+    end
+    if bps >= 1024 * 1024 * 0.1 then
+        return string.format("%.1f MB/s", bps / (1024 * 1024))
+    elseif bps >= 1024 then
+        return string.format("%.0f KB/s", bps / 1024)
+    end
+    return string.format("%d B/s", math.floor(bps))
+end
+
+-- Format remaining ETA cleanly (e.g., "1m 40s", "45s", "1h 05m").
+function DownloadQueue.formatEta(seconds)
+    local sec = tonumber(seconds)
+    if not sec or sec < 0 or sec ~= sec or sec == math.huge then
+        return "--"
+    end
+    local total = math.floor(sec + 0.5)
+    if total < 60 then
+        return string.format("%ds", total)
+    elseif total < 3600 then
+        local mins = math.floor(total / 60)
+        local rem = total % 60
+        return string.format("%dm %02ds", mins, rem)
+    else
+        local hrs = math.floor(total / 3600)
+        local mins = math.floor((total % 3600) / 60)
+        return string.format("%dh %02dm", hrs, mins)
+    end
+end
+
+-- Compute real-time download metrics from transferred bytes, total expected bytes, and elapsed seconds.
+function DownloadQueue.computeTransferMetrics(bytes_done, bytes_total, elapsed_sec)
+    local done = math.max(0, tonumber(bytes_done) or 0)
+    local total = math.max(0, tonumber(bytes_total) or 0)
+    local elapsed = tonumber(elapsed_sec) or 0
+    local speed_bps = (elapsed > 0 and done > 0) and (done / elapsed) or 0
+    local speed_mbs = speed_bps / (1024 * 1024)
+    local pct = nil
+    local eta_sec = nil
+    if total > 0 then
+        pct = math.min(100, math.max(0, math.floor((done * 100) / total + 0.5)))
+        if speed_bps > 0 then
+            eta_sec = math.max(0, (total - done) / speed_bps)
+        end
+    end
+    return {
+        bytes_done = done,
+        bytes_total = total,
+        elapsed_sec = elapsed,
+        speed_bps = speed_bps,
+        speed_mbs = speed_mbs,
+        speed_text = DownloadQueue.formatSpeed(speed_bps),
+        pct = pct,
+        eta_sec = eta_sec,
+        eta_text = DownloadQueue.formatEta(eta_sec),
+    }
+end
+
+-- Format live batch status banner:
+--   "[Series] Ch 14/87 — 68% — 4.1 MB/s — ETA 1m 40s"
+function DownloadQueue.formatProgressLine(info)
+    info = info or {}
+    local series = (type(info.series_title) == "string" and info.series_title ~= "") and info.series_title or "Komga"
+    local cur = math.max(1, math.floor(tonumber(info.current_index) or 1))
+    local tot = math.max(cur, math.floor(tonumber(info.total_items) or cur))
+
+    local metrics
+    if info.speed_bps ~= nil or info.eta_sec ~= nil or info.pct ~= nil then
+        metrics = {
+            pct = info.pct,
+            speed_text = DownloadQueue.formatSpeed(info.speed_bps or 0),
+            eta_text = DownloadQueue.formatEta(info.eta_sec),
+        }
+    else
+        metrics = DownloadQueue.computeTransferMetrics(info.bytes_done, info.bytes_total, info.elapsed_sec)
+    end
+
+    local parts = { string.format("[%s] Ch %d/%d", series, cur, tot) }
+    if metrics.pct ~= nil then
+        parts[#parts + 1] = string.format("%d%%", metrics.pct)
+    elseif (tonumber(info.bytes_done) or 0) > 0 then
+        parts[#parts + 1] = string.format("%.1f MB", (tonumber(info.bytes_done) or 0) / (1024 * 1024))
+    end
+    parts[#parts + 1] = metrics.speed_text
+    if metrics.eta_text and metrics.eta_text ~= "--" then
+        parts[#parts + 1] = "ETA " .. metrics.eta_text
+    end
+    return table.concat(parts, " — ")
+end
+
+-- Resolve deepest existing ancestor directory so disk-space queries succeed even before mkdir.
+local function existingAncestor(dir)
+    if type(dir) ~= "string" or dir == "" or dir:find("%z") then return nil end
+    local lfs = tryLfs()
+    local cur = dir:gsub("/+$", "")
+    if cur == "" then cur = "/" end
+    if not lfs or not lfs.attributes then return cur end
+    while cur and cur ~= "" do
+        if lfs.attributes(cur, "mode") == "directory" then
+            return cur
+        end
+        if cur == "/" then break end
+        local parent = cur:match("^(.*)/[^/]+$")
+        cur = (parent == "" and "/") or parent
+    end
+    return "/"
+end
+
+-- Query free bytes on filesystem hosting `dir` using KOReader `util.diskUsage` or POSIX `df -kP`.
+local function queryFreeBytes(dir, free_bytes_fn)
+    if type(free_bytes_fn) == "function" then
+        local ok, val = pcall(free_bytes_fn, dir)
+        if ok and type(val) == "number" and val >= 0 then
+            return val
+        end
+        return nil
+    end
+    local target = existingAncestor(dir)
+    if not target then return nil end
+
+    -- 1. Prefer KOReader's cross-platform `util.diskUsage(dir)`
+    local ok_u, util = pcall(require, "util")
+    if ok_u and util and type(util.diskUsage) == "function" then
+        local ok_du, du = pcall(util.diskUsage, target)
+        if ok_du and type(du) == "table" and type(du.available) == "number" then
+            return du.available
+        end
+    end
+
+    -- 2. POSIX fallback via `df -kP <quoted_dir>` (guard leading '-' against option injection)
+    local safe_target = (target:sub(1, 1) == "-") and ("./" .. target) or target
+    local ok_p, pipe = pcall(io.popen, "df -kP " .. shellQuote(safe_target) .. " 2>/dev/null")
+    if ok_p and pipe then
+        local _header = pipe:read("*l")
+        local line = pipe:read("*l")
+        pipe:close()
+        if type(line) == "string" and line ~= "" then
+            -- POSIX `df -kP` columns: Filesystem 1024-blocks Used Available Capacity Mounted
+            local _fs, _total, _used, avail_kb = line:match("^(%S+)%s+(%d+)%s+(%d+)%s+(%d+)")
+            if avail_kb then
+                return tonumber(avail_kb) * 1024
+            end
+        end
+    end
+    return nil
+end
+
+-- Low-storage pre-flight guardrail before launching batch / multi-series downloads.
+-- Returns: ok (bool), available_mb (number|nil), err_msg (string|nil)
+function DownloadQueue.checkAvailableSpace(dir, min_mb, opts)
+    opts = opts or {}
+    local required_mb = tonumber(min_mb) or 0
+    if required_mb <= 0 then
+        local free_b = queryFreeBytes(dir, opts.free_bytes_fn)
+        return true, free_b and (free_b / (1024 * 1024)) or nil, nil
+    end
+    if type(dir) ~= "string" or dir == "" or dir:find("%z") then
+        return false, nil, "invalid download directory for storage check"
+    end
+
+    local free_bytes = queryFreeBytes(dir, opts.free_bytes_fn)
+    if free_bytes == nil then
+        if opts.strict then
+            return false, nil, "unable to determine available storage space"
+        end
+        return true, nil, nil
+    end
+
+    local avail_mb = free_bytes / (1024 * 1024)
+    if avail_mb < required_mb then
+        return false, avail_mb, string.format(
+            "Low storage: %.1f MB available, need at least %d MB free before batch download",
+            avail_mb, math.ceil(required_mb)
+        )
+    end
+    return true, avail_mb, nil
+end
+
 -- Validate downloaded `.part` file before committing via os.rename:
 --   1. Non-zero size
 --   2. Exact Content-Length match (if server provided Content-Length)
@@ -135,14 +329,18 @@ function DownloadQueue.new(opts)
         cache = opts.cache,
         cover_cache = opts.cover_cache,
         sync_engine = opts.sync_engine,
+        reader_bridge = opts.reader_bridge,
         settings = opts.settings,
         download_dir = opts.download_dir,
+        clock_fn = opts.clock_fn,
+        free_bytes_fn = opts.free_bytes_fn,
         items = {},            -- ordered array of queue items
         by_book_id = {},       -- [book_id] = item (prevents duplicate queueing & single-slot hang!)
         paused = false,
         cancelled_all = false,
         running = false,
         active_book_id = nil,
+        live_metrics = nil,
         on_wifi_disable = opts.on_wifi_disable,
         on_prevent_standby = opts.on_prevent_standby,
         on_allow_standby = opts.on_allow_standby,
@@ -175,6 +373,30 @@ end
 
 function DownloadQueue:setClient(client)
     self.client = client
+end
+
+function DownloadQueue:setReaderBridge(reader_bridge)
+    self.reader_bridge = reader_bridge
+end
+
+function DownloadQueue:_now()
+    if type(self.clock_fn) == "function" then
+        return self.clock_fn()
+    end
+    return defaultClock()
+end
+
+function DownloadQueue:checkStorageSpace(min_mb, opts)
+    opts = opts or {}
+    local req_mb = min_mb
+    if req_mb == nil then
+        req_mb = (self.settings and self.settings:get("min_free_space_mb", 100)) or 0
+    end
+    local check_opts = {
+        free_bytes_fn = opts.free_bytes_fn or self.free_bytes_fn,
+        strict = opts.strict,
+    }
+    return DownloadQueue.checkAvailableSpace(opts.dir or self:getDownloadDir(), req_mb, check_opts)
 end
 
 function DownloadQueue:getDownloadDir()
@@ -427,6 +649,98 @@ function DownloadQueue:enqueueMultipleSeries(series_list, mode, opts)
     return aggregate
 end
 
+-- KILLER UX: 1-Tap "Sync All Subscriptions" across every subscribed manga!
+-- Iterates all subscribed series, pulls latest chapter list, enqueues all new unread chapters,
+-- optionally cleans up older finished chapters, and drains the queue (triggering auto-Wi-Fi-off when done!).
+-- opts: { mode = "unread", enqueue_only = bool, run = bool (default true), cleanup = bool (default true),
+--         keep_recent = number, skip_space_check = bool, min_free_mb = number, callbacks = table }
+function DownloadQueue:syncAllSubscriptions(opts)
+    opts = opts or {}
+    if not self.cache then
+        return nil, "cache store not initialized"
+    end
+    if not self.client then
+        return nil, "Komga client not configured"
+    end
+
+    local sub_ids = self.cache:getSubscribedSeriesIds()
+    local result = {
+        subscribed = #sub_ids,
+        synced = 0,
+        failed = 0,
+        added = 0,
+        skipped = 0,
+        already_queued = 0,
+        cleaned = 0,
+        errors = {},
+        per_series = {},
+        run_stats = nil,
+    }
+
+    if #sub_ids == 0 then
+        return result
+    end
+
+    if not opts.skip_space_check then
+        local space_ok, avail_mb, space_err = self:checkStorageSpace(opts.min_free_mb, opts)
+        if not space_ok then
+            return nil, space_err, { low_storage = true, available_mb = avail_mb }
+        end
+    end
+
+    local mode = opts.mode or "unread"
+    local bridge = opts.reader_bridge or self.reader_bridge
+    local keep_recent = opts.keep_recent
+    if keep_recent == nil then
+        keep_recent = self.settings and self.settings:get("keep_recent_chapters", 0) or 0
+    end
+
+    for idx, sid in ipairs(sub_ids) do
+        local series = self.cache:getSeries(sid)
+        -- Refresh latest series metadata from server if reachable
+        local remote_s = self.client:getSeriesDetail(sid)
+        if remote_s then
+            series = remote_s
+        elseif not series then
+            series = { id = sid, title = sid }
+        end
+
+        if opts.on_series_sync then
+            pcall(opts.on_series_sync, series, idx, #sub_ids)
+        end
+
+        local res, err = self:enqueueSeries(series, mode, opts)
+        if res then
+            result.synced = result.synced + 1
+            result.added = result.added + res.added
+            result.skipped = result.skipped + res.skipped
+            result.already_queued = result.already_queued + res.already_queued
+            result.per_series[#result.per_series + 1] = res
+            self.cache:markSubscriptionSynced(sid)
+
+            if opts.cleanup ~= false and bridge and keep_recent > 0 then
+                local ok_c, clean_res = pcall(bridge.cleanupFinishedChapters, bridge, sid, opts.current_book_id, keep_recent)
+                if ok_c and type(clean_res) == "table" and clean_res.deleted then
+                    result.cleaned = result.cleaned + clean_res.deleted
+                end
+            end
+        else
+            result.failed = result.failed + 1
+            result.errors[#result.errors + 1] = (series.title or sid) .. ": " .. tostring(err)
+        end
+    end
+
+    if self.cache.dirty then
+        self.cache:flush()
+    end
+
+    if not opts.enqueue_only and opts.run ~= false and result.added > 0 then
+        result.run_stats = self:runAll(opts.callbacks)
+    end
+
+    return result
+end
+
 function DownloadQueue:pause()
     self.paused = true
     for _, it in ipairs(self.items) do
@@ -568,6 +882,47 @@ function DownloadQueue:runItem(item, callbacks)
         return self.cancelled_all or item._cancel_requested == true
     end
 
+    local item_started_at = self:_now()
+    local batch_ctx = callbacks._batch_ctx
+
+    local function buildProgressMetrics(bytes, total)
+        local now = self:_now()
+        local b_done = bytes
+        local b_total = (total and total > 0) and total or (item.bytes_total or 0)
+        local elapsed = math.max(0.001, now - item_started_at)
+        local cur_idx = 1
+        local tot_items = 1
+
+        if batch_ctx then
+            b_done = batch_ctx.completed_bytes + bytes
+            elapsed = math.max(0.001, now - batch_ctx.started_at)
+            cur_idx = batch_ctx.current_index
+            tot_items = batch_ctx.total_items
+            if batch_ctx.known_total_bytes > 0 then
+                b_total = math.max(b_done, batch_ctx.known_total_bytes)
+            end
+        end
+
+        local m = DownloadQueue.computeTransferMetrics(b_done, b_total, elapsed)
+        m.series_title = item.series_title
+        m.current_index = cur_idx
+        m.total_items = tot_items
+        m.item_bytes = bytes
+        m.item_total = (total and total > 0) and total or (item.bytes_total or 0)
+        m.line = DownloadQueue.formatProgressLine({
+            series_title = item.series_title,
+            current_index = cur_idx,
+            total_items = tot_items,
+            bytes_done = b_done,
+            bytes_total = b_total,
+            elapsed_sec = elapsed,
+        })
+        item.speed_text = m.speed_text
+        item.eta_text = m.eta_text
+        self.live_metrics = m
+        return m
+    end
+
     local final_dest = item.dest
     local convert_fmt = self.settings and self.settings:get("convert_unsupported_images", "jpeg") or "off"
     local did_convert = false
@@ -587,8 +942,11 @@ function DownloadQueue:runItem(item, callbacks)
                     is_cancelled = isCancelled,
                     on_progress = function(page_idx, total_p, bytes)
                         item.bytes_downloaded = bytes
+                        local m = buildProgressMetrics(bytes, item.bytes_total)
+                        m.page_idx = page_idx
+                        m.total_pages = total_p
                         if callbacks.on_progress then
-                            return callbacks.on_progress(item, bytes, nil, page_idx, total_p)
+                            return callbacks.on_progress(item, bytes, nil, m, page_idx, total_p)
                         end
                     end,
                 }
@@ -614,9 +972,15 @@ function DownloadQueue:runItem(item, callbacks)
             is_cancelled = isCancelled,
             on_progress = function(bytes, total)
                 item.bytes_downloaded = bytes
-                if total and total > 0 then item.bytes_total = total end
+                if total and total > 0 then
+                    if batch_ctx and (item.bytes_total or 0) == 0 then
+                        batch_ctx.known_total_bytes = batch_ctx.known_total_bytes + total
+                    end
+                    item.bytes_total = total
+                end
+                local m = buildProgressMetrics(bytes, total)
                 if callbacks.on_progress then
-                    return callbacks.on_progress(item, bytes, total)
+                    return callbacks.on_progress(item, bytes, total, m)
                 end
             end,
             on_retry = function(attempt, max_attempts, delay)
@@ -718,19 +1082,46 @@ function DownloadQueue:runAll(callbacks)
 
     if self.on_prevent_standby then pcall(self.on_prevent_standby) end
 
+    -- Prepare batch telemetry context for live MB/s & ETA calculations across all pending items
+    local pending_count = 0
+    local known_total_bytes = 0
+    for _, it in ipairs(self.items) do
+        if it.status == "pending" then
+            pending_count = pending_count + 1
+            known_total_bytes = known_total_bytes + (tonumber(it.bytes_total) or 0)
+        end
+    end
+
+    local batch_ctx = {
+        started_at = self:_now(),
+        completed_bytes = 0,
+        known_total_bytes = known_total_bytes,
+        current_index = 0,
+        total_items = math.max(1, pending_count),
+    }
+
+    local run_cbs = {}
+    for k, v in pairs(callbacks) do run_cbs[k] = v end
+    run_cbs._batch_ctx = batch_ctx
+
     local processed = 0
     while not self.paused and not self.cancelled_all do
         local item = self:_findNextPending()
         if not item then break end
-        self:runItem(item, callbacks)
+        batch_ctx.current_index = processed + 1
+        self:runItem(item, run_cbs)
+        batch_ctx.completed_bytes = batch_ctx.completed_bytes + (tonumber(item.bytes_downloaded) or 0)
         processed = processed + 1
     end
 
     self.running = false
+    self.live_metrics = nil
     if self.on_allow_standby then pcall(self.on_allow_standby) end
 
     local stats = self:getStats()
     stats.processed = processed
+    stats.bytes_downloaded = batch_ctx.completed_bytes
+    stats.elapsed_sec = math.max(0, self:_now() - batch_ctx.started_at)
 
     -- Auto-disable Wi-Fi after unattended batch finishes cleanly (if enabled)
     local auto_wifi_off = self.settings and self.settings:get("auto_disable_wifi_after_batch", false)

@@ -101,6 +101,9 @@ function KomgaClient.new(opts)
         api_key = opts.api_key or "",
         allow_insecure_tls = opts.allow_insecure_tls == true,
         ca_bundle_path = opts.ca_bundle_path or "",
+        cf_access_client_id = opts.cf_access_client_id or "",
+        cf_access_client_secret = opts.cf_access_client_secret or "",
+        custom_headers = type(opts.custom_headers) == "table" and opts.custom_headers or nil,
         block_timeout = tonumber(opts.block_timeout) or 15,
         total_timeout = tonumber(opts.total_timeout) or -1,
         json_block_timeout = tonumber(opts.json_block_timeout) or 10,
@@ -136,6 +139,12 @@ function KomgaClient:_secrets(extra_secret)
     if type(self.api_key) == "string" and #self.api_key >= 4 then
         s[#s + 1] = self.api_key
     end
+    if type(self.cf_access_client_secret) == "string" and #self.cf_access_client_secret >= 4 then
+        s[#s + 1] = self.cf_access_client_secret
+    end
+    if type(self.cf_access_client_id) == "string" and #self.cf_access_client_id >= 4 then
+        s[#s + 1] = self.cf_access_client_id
+    end
     if type(extra_secret) == "string" and #extra_secret >= 4 then
         s[#s + 1] = extra_secret
     end
@@ -165,6 +174,19 @@ function KomgaClient:_buildHeaders(opts)
         headers["Authorization"] = opts.basic_auth_header
     elseif type(self.api_key) == "string" and self.api_key ~= "" then
         headers["X-API-Key"] = self.api_key
+    end
+    if type(self.cf_access_client_id) == "string" and self.cf_access_client_id ~= "" then
+        headers["CF-Access-Client-Id"] = self.cf_access_client_id
+    end
+    if type(self.cf_access_client_secret) == "string" and self.cf_access_client_secret ~= "" then
+        headers["CF-Access-Client-Secret"] = self.cf_access_client_secret
+    end
+    if type(self.custom_headers) == "table" then
+        for k, v in pairs(self.custom_headers) do
+            if type(k) == "string" and k ~= "" and type(v) == "string" and v ~= "" then
+                headers[k] = v
+            end
+        end
     end
     if type(opts.headers) == "table" then
         for k, v in pairs(opts.headers) do

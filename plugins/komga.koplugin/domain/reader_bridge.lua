@@ -181,6 +181,179 @@ function ReaderBridge:cleanupFinishedChapters(series_id, current_book_id, keep_r
     return { deleted = #deleted_paths, paths = deleted_paths }
 end
 
+-- Smart Continue Reading resolver (works 100% offline AND online!).
+-- Finds the most recently read/in-progress manga:
+--   1. In-progress downloaded chapter -> "resume" (instant 1-tap open!)
+--   2. Completed chapter whose next chapter is downloaded -> "next_chapter" (auto-open next!)
+--   3. Online fallback -> remote next chapter, Keep Reading (in-progress), or On Deck
+--   4. Offline fallback -> first unread downloaded chapter ready to start
+function ReaderBridge:resolveContinueReading(is_online)
+    local recent = self.cache and self.cache:getRecentReadBooks() or {}
+    local online_next_candidate = nil
+
+    for idx, book in ipairs(recent) do
+        local series = (book.seriesId and book.seriesId ~= "" and self.cache) and self.cache:getSeries(book.seriesId) or nil
+        if not book.completed then
+            local lp = self.cache and self.cache:getLocalPath(book.id) or nil
+            if lp then
+                return {
+                    mode = "resume",
+                    book = book,
+                    local_path = lp,
+                    series = series,
+                    is_downloaded = true,
+                    online = false,
+                }
+            elseif is_online and idx == 1 and not online_next_candidate then
+                online_next_candidate = {
+                    mode = "download_resume",
+                    book = book,
+                    local_path = nil,
+                    series = series,
+                    is_downloaded = false,
+                    online = true,
+                }
+            end
+        else
+            -- Most recently finished chapter -> look for next chapter in series!
+            local next_b = self:resolveNextBook(book.id, is_online)
+            if next_b then
+                local next_lp = self.cache and self.cache:getLocalPath(next_b.id) or nil
+                if next_lp then
+                    return {
+                        mode = "next_chapter",
+                        book = next_b,
+                        previous_book = book,
+                        local_path = next_lp,
+                        series = series or (next_b.seriesId and self.cache and self.cache:getSeries(next_b.seriesId)) or nil,
+                        is_downloaded = true,
+                        online = false,
+                    }
+                elseif is_online and not online_next_candidate then
+                    online_next_candidate = {
+                        mode = "download_next",
+                        book = next_b,
+                        previous_book = book,
+                        local_path = nil,
+                        series = series or (next_b.seriesId and self.cache and self.cache:getSeries(next_b.seriesId)) or nil,
+                        is_downloaded = false,
+                        online = true,
+                    }
+                end
+            end
+        end
+    end
+
+    if online_next_candidate then
+        return online_next_candidate
+    end
+
+    -- Online server lookup if nothing local was active
+    if is_online and self.client then
+        local ok_ip, ip_page = pcall(self.client.getBooksInProgress, self.client)
+        if ok_ip and type(ip_page) == "table" and type(ip_page.items) == "table" and #ip_page.items > 0 then
+            local b = ip_page.items[1]
+            if self.cache then
+                self.cache:recordBook(b)
+                self.cache:flush()
+            end
+            local lp = self.cache and self.cache:getLocalPath(b.id) or nil
+            return {
+                mode = lp and "resume" or "download_resume",
+                book = b,
+                local_path = lp,
+                series = self.cache and b.seriesId and self.cache:getSeries(b.seriesId) or nil,
+                is_downloaded = lp ~= nil,
+                online = true,
+            }
+        end
+
+        local ok_od, od_page = pcall(self.client.getOnDeck, self.client)
+        if ok_od and type(od_page) == "table" and type(od_page.items) == "table" and #od_page.items > 0 then
+            local b = od_page.items[1]
+            if self.cache then
+                self.cache:recordBook(b)
+                self.cache:flush()
+            end
+            local lp = self.cache and self.cache:getLocalPath(b.id) or nil
+            return {
+                mode = lp and "next_chapter" or "download_next",
+                book = b,
+                local_path = lp,
+                series = self.cache and b.seriesId and self.cache:getSeries(b.seriesId) or nil,
+                is_downloaded = lp ~= nil,
+                online = true,
+            }
+        end
+    end
+
+    -- Offline fallback: first unread (or first available) downloaded chapter
+    if self.cache then
+        local dl_series = self.cache:getDownloadedSeries()
+        for _, s in ipairs(dl_series) do
+            for _, b in ipairs(s.downloadedBooks or {}) do
+                if not b.completed then
+                    local lp = self.cache:getLocalPath(b.id)
+                    if lp then
+                        return {
+                            mode = "start_downloaded",
+                            book = b,
+                            local_path = lp,
+                            series = s,
+                            is_downloaded = true,
+                            online = false,
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    return nil
+end
+
+-- Format human-readable Hero title/badge for Continue Reading candidate.
+function ReaderBridge.formatContinueReadingHero(cand)
+    if type(cand) ~= "table" or type(cand.book) ~= "table" then return nil end
+    local b = cand.book
+    local s_title = (cand.series and cand.series.title and cand.series.title ~= "" and cand.series.title)
+        or (b.seriesTitle ~= "" and b.seriesTitle)
+        or "Manga"
+    local ch = (b.number and b.number ~= "") and ("#" .. tostring(b.number)) or (b.title or "")
+    local label_prefix
+    if cand.mode == "resume" then
+        label_prefix = "Continue Reading"
+    elseif cand.mode == "next_chapter" then
+        label_prefix = "Up Next"
+    elseif cand.mode == "download_next" then
+        label_prefix = "Download & Next"
+    elseif cand.mode == "download_resume" then
+        label_prefix = "Download & Resume"
+    else
+        label_prefix = "Start Reading"
+    end
+
+    local badge
+    if cand.mode == "resume" and b.page and b.page > 0 then
+        if b.pagesCount and b.pagesCount > 0 then
+            badge = string.format("p.%d/%d", b.page, b.pagesCount)
+        else
+            badge = string.format("p.%d", b.page)
+        end
+    elseif cand.is_downloaded then
+        badge = "Offline Ready"
+    else
+        badge = "Online"
+    end
+
+    return {
+        title = string.format("%s: %s %s", label_prefix, s_title, ch),
+        badge = badge,
+        series_title = s_title,
+        chapter_label = ch,
+    }
+end
+
 -- Determine whether a Komga series/book should activate Manga Mode (RIGHT_TO_LEFT).
 function ReaderBridge:shouldUseMangaMode(book_id)
     if self.settings and not self.settings:get("auto_manga_mode", true) then

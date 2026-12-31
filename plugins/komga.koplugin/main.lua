@@ -72,6 +72,7 @@ function KomgaPlugin:init()
         settings = self.settings,
         sync_engine = self.sync_engine,
     }
+    self.queue:setReaderBridge(self.reader_bridge)
 
     self:rebuildClient()
 
@@ -94,6 +95,8 @@ function KomgaPlugin:rebuildClient()
             api_key = self.settings:get("api_key", ""),
             allow_insecure_tls = self.settings:get("allow_insecure_tls", false),
             ca_bundle_path = self.settings:get("ca_bundle_path", ""),
+            cf_access_client_id = self.settings:get("cf_access_client_id", ""),
+            cf_access_client_secret = self.settings:get("cf_access_client_secret", ""),
             block_timeout = self.settings:get("block_timeout", 15),
             total_timeout = self.settings:get("total_timeout", -1),
         }
@@ -122,6 +125,12 @@ function KomgaPlugin:registerDispatcherActions()
         category = "none",
         event = "KomgaDownloadQueue",
         title = _("Komga: Download Queue"),
+        general = true,
+    })
+    Dispatcher:registerAction("komga_sync_subscriptions", {
+        category = "none",
+        event = "KomgaSyncSubscriptions",
+        title = _("Komga: Sync Subscribed Series"),
         general = true,
     })
     Dispatcher:registerAction("komga_sync_push", {
@@ -173,34 +182,47 @@ function KomgaPlugin:startQueueRunner(on_update, opts)
     opts = opts or {}
     if self.queue.running then return end
 
+    if not opts.skip_space_check then
+        local space_ok, _avail_mb, space_err = self.queue:checkStorageSpace()
+        if not space_ok then
+            UIManager:show(InfoMessage:new{
+                text = T(_("Download blocked by storage guardrail:\n%1"), tostring(space_err)),
+                timeout = 5,
+            })
+            return
+        end
+    end
+
     local function runBatch()
         Trapper:wrap(function()
-            local total_to_run = self.queue:getStats().pending
+            local total_to_run = math.max(1, self.queue:getStats().pending)
             local completed_now = 0
             local last_ui_tick = 0
 
             local stats = self.queue:runAll({
                 on_item_start = function(item)
-                    local go = Trapper:info(T(_("Downloading %1/%2: %3 #%4"),
-                        completed_now + 1, math.max(1, total_to_run),
-                        item.series_title ~= "" and item.series_title or "Komga",
-                        item.number ~= "" and item.number or "?"))
+                    local s_title = item.series_title ~= "" and item.series_title or "Komga"
+                    local go = Trapper:info(T(_("[%1] Ch %2/%3 — Starting…\nTap to cancel"),
+                        s_title, completed_now + 1, total_to_run))
                     if go == false then
                         self.queue:cancelAll()
                     end
                     if on_update then pcall(on_update) end
                 end,
-                on_progress = function(item, bytes, total)
+                on_progress = function(item, bytes, total, metrics)
                     local now = os.time()
                     if now - last_ui_tick >= 1 then
                         last_ui_tick = now
-                        local pct = (total and total > 0)
-                            and string.format(" (%d%%)", math.min(100, math.floor(bytes * 100 / total)))
-                            or string.format(" (%.1f MB)", bytes / (1024 * 1024))
-                        local go = Trapper:info(T(_("Downloading %1/%2: %3 #%4%5\nTap to cancel"),
-                            completed_now + 1, math.max(1, total_to_run),
-                            item.series_title ~= "" and item.series_title or "Komga",
-                            item.number ~= "" and item.number or "?", pct))
+                        local line = (type(metrics) == "table" and metrics.line)
+                            or DownloadQueue.formatProgressLine({
+                                series_title = item.series_title,
+                                current_index = completed_now + 1,
+                                total_items = total_to_run,
+                                bytes_done = bytes,
+                                bytes_total = total or item.bytes_total or 0,
+                                elapsed_sec = 1,
+                            })
+                        local go = Trapper:info(line .. "\n" .. _("Tap to cancel"))
                         if go == false then
                             self.queue:cancelAll()
                             return false
@@ -244,6 +266,78 @@ function KomgaPlugin:startQueueRunner(on_update, opts)
     runBatch()
 end
 
+-- 1-Tap "Sync All Subscriptions": pulls latest chapters for every subscribed series,
+-- runs storage guardrail + optional finished-chapter cleanup, and downloads all new unread chapters.
+function KomgaPlugin:syncSubscriptions(opts)
+    opts = opts or {}
+    if not self.client then
+        UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
+        return
+    end
+    local sub_ids = self.cache:getSubscribedSeriesIds()
+    if #sub_ids == 0 then
+        UIManager:show(InfoMessage:new{
+            text = _("No subscribed series yet.\nLong-press any manga series and choose 'Subscribe to Series'."),
+            timeout = 4,
+        })
+        return
+    end
+
+    local space_ok, _avail_mb, space_err = self.queue:checkStorageSpace()
+    if not space_ok then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Sync blocked by storage guardrail:\n%1"), tostring(space_err)),
+            timeout = 5,
+        })
+        return
+    end
+
+    local function runSync()
+        Trapper:wrap(function()
+            Trapper:info(T(_("Checking %1 subscribed series for new chapters…"), #sub_ids))
+            local res, err = self.queue:syncAllSubscriptions({
+                enqueue_only = true,
+                skip_space_check = true,
+                current_book_id = self.current_book_id,
+                on_series_sync = function(series, idx, total)
+                    Trapper:info(T(_("Syncing subscriptions (%1/%2): %3…"), idx, total, series.title or series.id))
+                end,
+            })
+            Trapper:clear()
+            if not res then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Subscription sync failed: %1"), tostring(err)),
+                    timeout = 4,
+                })
+                return
+            end
+            if res.added == 0 then
+                local msg = T(_("Subscriptions up to date (%1 series checked)."), res.synced)
+                if res.cleaned and res.cleaned > 0 then
+                    msg = msg .. "\n" .. T(_("Cleaned %1 older finished chapter(s)."), res.cleaned)
+                end
+                UIManager:show(InfoMessage:new{ text = msg, timeout = 3 })
+                if opts.on_update then pcall(opts.on_update) end
+                return
+            end
+            UIManager:show(InfoMessage:new{
+                text = T(_("Found %1 new chapter(s) across %2 subscribed series. Downloading…"),
+                    res.added, res.synced),
+                timeout = 2,
+            })
+            self:startQueueRunner(opts.on_update, { skip_space_check = true })
+        end)
+    end
+
+    if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+        if NetworkMgr.runWhenOnline then
+            NetworkMgr:runWhenOnline(runSync)
+            return
+        end
+    end
+    runSync()
+end
+
 -- Dispatcher event handlers
 function KomgaPlugin:onKomgaBrowse()
     self:showBrowser()
@@ -257,6 +351,11 @@ end
 
 function KomgaPlugin:onKomgaDownloadQueue()
     self:showQueueDialog()
+    return true
+end
+
+function KomgaPlugin:onKomgaSyncSubscriptions()
+    self:syncSubscriptions()
     return true
 end
 
@@ -342,6 +441,8 @@ function KomgaPlugin:onReaderReady()
 
     self.last_page = self:_currentPage()
     self.last_total_pages = self:_totalPages()
+    self.cache:recordLastOpened(book_id)
+    self.cache:flush()
 
     -- 1. Auto-Manga Mode (RTL + PReader Manga Mode broadcast)
     self.reader_bridge:applyAutoMangaMode(self.ui, book_id)

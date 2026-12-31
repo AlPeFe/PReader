@@ -405,9 +405,32 @@ if awk '$4~/(^|,)ro($|,)/' /proc/mounts | grep ' /mnt/sd '; then
     mount -o remount,rw /mnt/sd
 fi
 
+# Lightweight POSIX-sh crash log sanitizer: redact accidental credential leaks
+# before displaying or persisting crash.log on FAT32 /mnt/onboard.
+ko_sanitize_stream() {
+    sed \
+        -e 's/\([Xx]-[Aa][Pp][Ii]-[Kk][Ee][Yy]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's/\([Cc][Ff]-[Aa][Cc][Cc][Ee][Ss][Ss]-[Cc][Ll][Ii][Ee][Nn][Tt]-[Ss][Ee][Cc][Rr][Ee][Tt]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's/\([Cc][Ff]-[Aa][Cc][Cc][Ee][Ss][Ss]-[Cc][Ll][Ii][Ee][Nn][Tt]-[Ii][Dd]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's/\([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[Bb][Aa][Ss][Ii][Cc][[:space:]][[:space:]]*[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's/\([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]][[:space:]]*[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's/\([Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]["'\'']\{0,1\}]\{0,1\}[[:space:]]*[:=][[:space:]]*["'\'']\{0,1\}\)[^[:space:]"'\'',;}]*/\1REDACTED/g' \
+        -e 's|\([a-zA-Z][a-zA-Z0-9+.-]*://\)[^[:space:]/@]*:[^[:space:]/@]*@|\1REDACTED@|g'
+}
+
+ko_sanitize_crash_log() {
+    if [ -f crash.log ]; then
+        if ko_sanitize_stream <crash.log >crash.log.sanitized 2>/dev/null; then
+            mv -f crash.log.sanitized crash.log
+        else
+            rm -f crash.log.sanitized
+        fi
+    fi
+}
+
 # we keep at most 500KB worth of crash log
 if [ -e crash.log ]; then
-    tail -c 500000 crash.log >crash.log.new
+    tail -c 500000 crash.log | ko_sanitize_stream >crash.log.new
     mv -f crash.log.new crash.log
 fi
 
@@ -473,8 +496,9 @@ while [ ${RETURN_VALUE} -ne 0 ]; do
             # shellcheck disable=SC2086
             ./fbink -q ${FBINK_BATCH_FLAG} ${FBINK_BGLESS_FLAG} -m -y 2 -W ${FBINK_WFM} -- "Tap the screen to continue."
         fi
-        # And then print the tail end of the log on the bottom of the screen...
-        crashLog="$(tail -n 25 crash.log | sed -e 's/\t/    /g')"
+        # Sanitize crash.log on disk and before rendering crash tail on screen...
+        ko_sanitize_crash_log
+        crashLog="$(tail -n 25 crash.log | ko_sanitize_stream | sed -e 's/\t/    /g')"
         # The idea for the margins being to leave enough room for an fbink -Z bar, small horizontal margins, and a font size based on what 6pt looked like @ 265dpi
         # shellcheck disable=SC2086
         ./fbink -q ${FBINK_BATCH_FLAG} ${FBINK_BGLESS_FLAG} -t regular=./fonts/droid/DroidSansMono.ttf,top=$((viewHeight / 2 + FONTH * 2 + FONTH / 2)),left=$((viewWidth / 60)),right=$((viewWidth / 60)),px=$((viewHeight / 64))${FBINK_OT_PADDING} -W ${FBINK_WFM} -- "${crashLog}"
@@ -628,7 +652,17 @@ if [ ${RETURN_VALUE} -ne ${KO_RC_HALT} ]; then
     if [ "${VIA_NICKEL}" = "true" ]; then
         if [ "${FROM_KFMON}" = "true" ]; then
             # KFMon is the only launcher that has a toggle to either reboot or restart Nickel on exit
-            if grep -q "reboot_on_exit=false" "/mnt/onboard/.adds/kfmon/config/koreader.ini" 2>/dev/null; then
+            case "${KOREADER_DIR}" in
+                */preader)
+                    KFMON_CFG="/mnt/onboard/.adds/kfmon/config/preader.ini"
+                    [ -f "${KFMON_CFG}" ] || KFMON_CFG="/mnt/onboard/.adds/kfmon/config/koreader.ini"
+                    ;;
+                *)
+                    KFMON_CFG="/mnt/onboard/.adds/kfmon/config/koreader.ini"
+                    [ -f "${KFMON_CFG}" ] || KFMON_CFG="/mnt/onboard/.adds/kfmon/config/preader.ini"
+                    ;;
+            esac
+            if grep -q "reboot_on_exit=false" "${KFMON_CFG}" 2>/dev/null; then
                 # KFMon asked us to restart nickel on exit (default since KFMon 0.9.5)
                 ./nickel.sh &
             else
@@ -658,6 +692,9 @@ else
         fi
     fi
 fi
+
+# Final sanitization pass on crash.log before returning to Nickel/USBMS
+ko_sanitize_crash_log
 
 # Wipe the clones on exit
 rm -f "/tmp/koreader.sh"

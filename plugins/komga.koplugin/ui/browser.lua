@@ -12,6 +12,7 @@ local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local Menu = require("ui/widget/menu")
+local NetworkMgr = require("ui/network/manager")
 local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -21,6 +22,7 @@ local T = require("ffi/util").template
 local KomgaGridMenu = require("ui/grid_menu")
 local KomgaListMenu = require("ui/list_menu")
 local ChapterPicker = require("ui/chapter_picker")
+local ReaderBridge = require("domain/reader_bridge")
 local Selection = require("domain/selection")
 
 local Screen = Device.screen
@@ -111,6 +113,14 @@ local function triggerSeriesBatchDownload(plugin, series, mode, opts, on_done)
         UIManager:show(InfoMessage:new{ text = _("Komga server not configured."), timeout = 3 })
         return
     end
+    local space_ok, _avail_mb, space_err = plugin.queue:checkStorageSpace()
+    if not space_ok then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Download blocked by storage guardrail:\n%1"), tostring(space_err)),
+            timeout = 5,
+        })
+        return
+    end
     Trapper:wrap(function()
         Trapper:info(T(_("Planning chapters for %1…"), series.title or series.id))
         local res, err = plugin.queue:enqueueSeries(series, mode, opts)
@@ -132,7 +142,7 @@ local function triggerSeriesBatchDownload(plugin, series, mode, opts, on_done)
                 res.added, series.title, res.skipped),
             timeout = 2,
         })
-        plugin:startQueueRunner(on_done)
+        plugin:startQueueRunner(on_done, { skip_space_check = true })
     end)
 end
 
@@ -144,6 +154,14 @@ local function triggerMultiSeriesBatchDownload(plugin, series_list, mode, label,
     end
     if #series_list == 0 then
         UIManager:show(InfoMessage:new{ text = _("No series selected."), timeout = 2 })
+        return
+    end
+    local space_ok, _avail_mb, space_err = plugin.queue:checkStorageSpace()
+    if not space_ok then
+        UIManager:show(InfoMessage:new{
+            text = T(_("Batch download blocked by storage guardrail:\n%1"), tostring(space_err)),
+            timeout = 5,
+        })
         return
     end
     Trapper:wrap(function()
@@ -162,7 +180,7 @@ local function triggerMultiSeriesBatchDownload(plugin, series_list, mode, label,
                 agg.added, agg.series_count, agg.skipped),
             timeout = 2,
         })
-        plugin:startQueueRunner(on_done)
+        plugin:startQueueRunner(on_done, { skip_space_check = true })
     end)
 end
 
@@ -227,6 +245,32 @@ function Browser.showSeriesActionMenu(plugin, series, opts)
     end
 
     local rows = {}
+    local is_subscribed = plugin.cache:isSubscribed(series.id)
+
+    rows[#rows + 1] = {{
+        text = is_subscribed
+            and _("★ Unsubscribe from Series")
+            or _("☆ Subscribe to Series (Auto-Sync)"),
+        callback = function()
+            UIManager:close(dlg)
+            if is_subscribed then
+                plugin.cache:unsubscribeSeries(series.id)
+                plugin.cache:flush()
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Unsubscribed from %1."), series.title or series.id),
+                    timeout = 2,
+                })
+            else
+                plugin.cache:subscribeSeries(series.id, series)
+                plugin.cache:flush()
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Subscribed to %1! Use 'Sync Subscriptions' to pull new chapters."), series.title or series.id),
+                    timeout = 3,
+                })
+            end
+            if on_changed then on_changed() end
+        end,
+    }}
 
     if not offline_only and plugin.client then
         rows[#rows + 1] = {{
@@ -357,12 +401,24 @@ function Browser.showSeriesView(plugin, opts)
         local entries = {}
         for _, series in ipairs(series_list) do
             local dl_count = series.downloadedCount or plugin.cache:countDownloadedInSeries(series.id)
+            local total_ch = tonumber(series.booksCount) or 0
+            local read_ch = tonumber(series.booksReadCount) or 0
+            if read_ch == 0 and total_ch > 0 and series.booksUnreadCount ~= nil then
+                local unread_ch = tonumber(series.booksUnreadCount) or 0
+                local inprog_ch = tonumber(series.booksInProgressCount) or 0
+                read_ch = math.max(0, total_ch - unread_ch - inprog_ch)
+            end
+            local progress_ratio = (total_ch > 0) and math.min(1, read_ch / total_ch) or 0
+            local download_ratio = (total_ch > 0) and math.min(1, dl_count / total_ch) or 0
             entries[#entries + 1] = {
                 text = series.title or _("Untitled"),
                 subtitle = seriesSubtitle(series, dl_count),
                 cover_type = "series",
                 cover_id = series.id,
                 select_id = series.id,
+                subscribed = plugin.cache:isSubscribed(series.id),
+                progress_ratio = progress_ratio,
+                download_ratio = download_ratio,
                 downloaded_badge = seriesDownloadedBadge(series, dl_count),
                 status_badge = seriesStatusBadge(series),
                 series = series,
@@ -573,6 +629,17 @@ function Browser.showOfflineLibrary(plugin)
         title = _("Downloaded / Offline Library"),
         series = downloaded_series,
         offline_only = true,
+    })
+end
+
+-- Show Subscribed Series (works offline from cache, or refreshable online!)
+function Browser.showSubscribedSeries(plugin)
+    local subscribed = plugin.cache:getSubscribedSeries()
+    local is_online = NetworkMgr and NetworkMgr.isOnline and NetworkMgr:isOnline()
+    Browser.showSeriesView(plugin, {
+        title = _("★ Subscribed Series"),
+        series = subscribed,
+        offline_only = not (is_online and plugin.client ~= nil),
     })
 end
 
@@ -804,11 +871,74 @@ end
 -- Main Hub Screen (opens instantaneously online OR offline!)
 function Browser.showHub(plugin)
     local dl_series_count = #plugin.cache:getDownloadedSeries()
+    local sub_ids = plugin.cache:getSubscribedSeriesIds()
+    local sub_count = #sub_ids
     local q_stats = plugin.queue:getStats()
     local dirty_count = plugin.cache:dirtyProgressCount()
     local is_cfg = plugin.settings:isConfigured()
+    local is_online = NetworkMgr and NetworkMgr.isOnline and NetworkMgr:isOnline() or false
 
-    local items = {
+    local items = {}
+
+    -- 1. Smart Continue Reading Hero (works 100% offline AND online!)
+    local continue_cand = plugin.reader_bridge:resolveContinueReading(is_online)
+    local hero = continue_cand and ReaderBridge.formatContinueReadingHero(continue_cand) or nil
+    if continue_cand and hero then
+        items[#items + 1] = {
+            text = "▶ " .. hero.title,
+            mandatory = hero.badge,
+            callback = function()
+                if continue_cand.local_path then
+                    plugin:openBookFile(continue_cand.local_path)
+                elseif plugin.client and continue_cand.book then
+                    local series_books = continue_cand.book.seriesId
+                        and plugin.cache:getBooksInSeries(continue_cand.book.seriesId)
+                        or { continue_cand.book }
+                    local summary, err = plugin.queue:enqueueBooks({ continue_cand.book }, series_books)
+                    if not summary then
+                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                        return
+                    end
+                    plugin:startQueueRunner(nil, { open_book_id = continue_cand.book.id })
+                else
+                    UIManager:show(InfoMessage:new{
+                        text = _("Chapter is not downloaded and device is offline."),
+                        timeout = 3,
+                    })
+                end
+            end,
+            hold_callback = function()
+                if continue_cand.series then
+                    ChapterPicker.show(plugin, {
+                        series = continue_cand.series,
+                        offline_only = not (is_online and plugin.client ~= nil),
+                    })
+                end
+            end,
+        }
+    end
+
+    -- 2. 1-Tap Sync Subscriptions right at the top of Komga Home Hub!
+    items[#items + 1] = {
+        text = "★ " .. _("Sync Subscriptions (Download New Chapters)"),
+        mandatory = sub_count > 0 and T(_("%1 series"), sub_count) or _("None yet"),
+        callback = function()
+            plugin:syncSubscriptions()
+        end,
+        hold_callback = function()
+            Browser.showSubscribedSeries(plugin)
+        end,
+    }
+
+    if sub_count > 0 then
+        items[#items + 1] = {
+            text = "★ " .. _("Subscribed Series"),
+            mandatory = T(_("%1 series"), sub_count),
+            callback = function() Browser.showSubscribedSeries(plugin) end,
+        }
+    end
+
+    local core_items = {
         {
             text = "📚 " .. _("Downloaded / Offline Library"),
             mandatory = T(_("%1 series"), dl_series_count),
@@ -875,6 +1005,10 @@ function Browser.showHub(plugin)
         },
     }
 
+    for _, it in ipairs(core_items) do
+        items[#items + 1] = it
+    end
+
     if dirty_count > 0 then
         items[#items + 1] = {
             text = "🔄 " .. _("Sync Offline Progress Now"),
@@ -901,8 +1035,13 @@ function Browser.showHub(plugin)
         }
     end
 
+    local active_profile = plugin.settings:getActiveProfileName()
+    local hub_title = active_profile ~= ""
+        and T(_("Komga Manga Hub (%1)"), active_profile)
+        or _("Komga Manga Hub")
+
     local hub = Menu:new{
-        title = _("Komga Manga Hub"),
+        title = hub_title,
         item_table = items,
         is_borderless = true,
         is_popout = false,
@@ -911,6 +1050,11 @@ function Browser.showHub(plugin)
         onMenuSelect = function(_self, item)
             if item and item.callback then
                 item.callback()
+            end
+        end,
+        onMenuHold = function(_self, item)
+            if item and item.hold_callback then
+                item.hold_callback()
             end
         end,
     }

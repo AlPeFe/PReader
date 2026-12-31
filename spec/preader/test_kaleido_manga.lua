@@ -522,25 +522,583 @@ run_test("RTL & LTR virtual spread navigation across mixed single + spread pages
 end)
 
 --------------------------------------------------------------------------------
--- 6. LuaJIT syntax/bytecode check on all created & modified Lua files
+-- 6. Fast FFI Smart Margin Auto-Crop (detectContentBBox) tests & benchmark
+--------------------------------------------------------------------------------
+run_test("detectContentBBox: crops uniform white margins on BB8 & RGB32 (RGBA/BGRA) with safety padding", function()
+    -- Case A: BB8 200x300 with 30px white margins around a dark panel [30..169] x [40..259]
+    local bb8 = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            bb8:setPixel8(x, y, 246)
+        end
+    end
+    for y = 40, 259 do
+        for x = 30, 169 do
+            bb8:setPixel8(x, y, ((x + y) % 7 == 0) and 20 or 140)
+        end
+    end
+    -- Add a single isolated dust speck in the top margin (must be ignored by noise_ratio)
+    bb8:setPixel8(100, 5, 0)
+
+    local box8 = KaleidoManga.detectContentBBox(bb8, { padding = 6 })
+    assert_eq(box8.cropped, true, "White-bordered BB8 scan must be cropped")
+    assert_eq(box8.margin_type, "white", "Margin type should be white")
+    assert_true(box8.x0 <= 30 and box8.x0 >= 20, "x0 includes safety padding, got " .. box8.x0)
+    assert_true(box8.y0 <= 40 and box8.y0 >= 30, "y0 includes safety padding, got " .. box8.y0)
+    assert_true(box8.x1 >= 170 and box8.x1 <= 180, "x1 includes safety padding, got " .. box8.x1)
+    assert_true(box8.y1 >= 260 and box8.y1 <= 270, "y1 includes safety padding, got " .. box8.y1)
+
+    -- Case B: RGB32 (both RGBA and BGRA)
+    for _, is_bgr in ipairs({ false, true }) do
+        local bb32 = MockBB.new(200, 300, MockBB.TYPE_BBRGB32)
+        bb32:fillRGB(248, 247, 245, is_bgr)
+        for y = 36, 263 do
+            for x = 28, 171 do
+                bb32:setPixelRGB(x, y, 30, 30, 30, is_bgr)
+            end
+        end
+        local box32 = KaleidoManga.detectContentBBox(bb32, { is_bgr = is_bgr, padding = 4 })
+        assert_eq(box32.cropped, true, "White-bordered RGB32 scan must be cropped")
+        assert_eq(box32.margin_type, "white", "RGB32 margin type should be white")
+        assert_true(box32.x0 <= 28 and box32.x0 >= 20, "RGB32 x0 padded")
+        assert_true(box32.y0 <= 36 and box32.y0 >= 28, "RGB32 y0 padded")
+    end
+end)
+
+run_test("detectContentBBox: crops uniform black margins (letterbox/frame)", function()
+    local bb = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            bb:setPixel8(x, y, 14)
+        end
+    end
+    for y = 45, 254 do
+        for x = 24, 175 do
+            bb:setPixel8(x, y, 225)
+        end
+    end
+
+    local box = KaleidoManga.detectContentBBox(bb, { padding = 5 })
+    assert_eq(box.cropped, true, "Black-bordered scan must be cropped")
+    assert_eq(box.margin_type, "black", "Margin type should be black")
+    assert_true(box.x0 <= 24 and box.x0 >= 15, "Black-margin x0 accurate")
+    assert_true(box.y0 <= 45 and box.y0 >= 36, "Black-margin y0 accurate")
+    assert_true(box.x1 >= 176 and box.x1 <= 185, "Black-margin x1 accurate")
+    assert_true(box.y1 >= 255 and box.y1 <= 264, "Black-margin y1 accurate")
+end)
+
+run_test("detectContentBBox: full-bleed page is NOT cropped", function()
+    local bb = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            -- Artwork spanning all 4 edges with textured mid-grays and ink
+            bb:setPixel8(x, y, ((x * 3 + y * 5) % 2 == 0) and 40 or 180)
+        end
+    end
+    local box = KaleidoManga.detectContentBBox(bb)
+    assert_eq(box.cropped, false, "Full-bleed page must not be cropped")
+    assert_eq(box.x0, 0, "Full-bleed x0 == 0")
+    assert_eq(box.y0, 0, "Full-bleed y0 == 0")
+    assert_eq(box.x1, 200, "Full-bleed x1 == w")
+    assert_eq(box.y1, 300, "Full-bleed y1 == h")
+end)
+
+run_test("detectContentBBox: minimalist/splash & blank pages guarded against over-cropping", function()
+    -- Minimalist white splash page: tiny centered title block (30x20 on 200x300)
+    local white_splash = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            white_splash:setPixel8(x, y, 250)
+        end
+    end
+    for y = 140, 159 do
+        for x = 85, 114 do
+            white_splash:setPixel8(x, y, 10)
+        end
+    end
+    local box_ws = KaleidoManga.detectContentBBox(white_splash)
+    assert_eq(box_ws.cropped, false, "Minimalist white splash must NOT be over-cropped")
+    assert_eq(box_ws.reason, "min_content_guard", "Should hit min_content_guard")
+    assert_eq(box_ws.w, 200, "Full width preserved")
+    assert_eq(box_ws.h, 300, "Full height preserved")
+
+    -- Minimalist black splash page: small centered white speech bubble
+    local black_splash = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            black_splash:setPixel8(x, y, 8)
+        end
+    end
+    for y = 120, 170 do
+        for x = 75, 125 do
+            black_splash:setPixel8(x, y, 245)
+        end
+    end
+    local box_bs = KaleidoManga.detectContentBBox(black_splash)
+    assert_eq(box_bs.cropped, false, "Minimalist black splash must NOT be over-cropped")
+    assert_eq(box_bs.reason, "min_content_guard", "Black splash hits min_content_guard")
+
+    -- Completely blank white page
+    local blank = MockBB.new(200, 300, MockBB.TYPE_BB8)
+    for y = 0, 299 do
+        for x = 0, 199 do
+            blank:setPixel8(x, y, 255)
+        end
+    end
+    local box_blank = KaleidoManga.detectContentBBox(blank)
+    assert_eq(box_blank.cropped, false, "Blank page must not be cropped")
+
+    -- Pure-Lua table fallback
+    local w, h = 100, 140
+    local tbl = {}
+    for y = 0, h - 1 do
+        for x = 0, w - 1 do
+            local is_art = (x >= 16 and x <= 83 and y >= 20 and y <= 119)
+            tbl[y * w + x + 1] = is_art and 40 or 248
+        end
+    end
+    local lua_bb = { w = w, h = h, stride = w, fmt = MockBB.TYPE_BB8, data = tbl }
+    local box_lua = KaleidoManga.detectContentBBox(lua_bb, { padding = 2 })
+    assert_eq(box_lua.cropped, true, "Pure-Lua table fallback crops bordered page")
+    assert_true(box_lua.x0 <= 16 and box_lua.y0 <= 20, "Pure-Lua fallback padding honored")
+end)
+
+run_test("detectContentBBox: benchmark < 2ms at Kobo Clara Colour 1072x1448", function()
+    local w, h = 1072, 1448
+    local bb8 = MockBB.new(w, h, MockBB.TYPE_BB8)
+    ffi.fill(bb8.data, w * h, 245)
+    for y = 90, h - 91 do
+        ffi.fill(bb8.data + y * w + 70, w - 140, 32)
+    end
+
+    -- Warm up LuaJIT traces
+    for _ = 1, 5 do
+        local b = KaleidoManga.detectContentBBox(bb8)
+        assert_eq(b.cropped, true, "1072x1448 bordered page must crop")
+    end
+
+    local iters = 30
+    local t0 = os.clock()
+    for _ = 1, iters do
+        KaleidoManga.detectContentBBox(bb8)
+    end
+    local ms_bb8 = ((os.clock() - t0) * 1000) / iters
+    io.write(string.format("    [BENCH] detectContentBBox(1072x1448 BB8): %.3f ms/page\n", ms_bb8))
+    assert_true(ms_bb8 < 2.0, string.format("Expected <2.0ms (BB8) at 1072x1448, got %.3fms", ms_bb8))
+
+    -- Also benchmark 32bpp RGB32 at 1072x1448
+    local bb32 = MockBB.new(w, h, MockBB.TYPE_BBRGB32)
+    ffi.fill(bb32.data, w * h * 4, 245)
+    for y = 90, h - 91 do
+        ffi.fill(bb32.data + y * w * 4 + 70 * 4, (w - 140) * 4, 32)
+    end
+    for _ = 1, 5 do
+        local b = KaleidoManga.detectContentBBox(bb32, { is_bgr = true })
+        assert_eq(b.cropped, true, "1072x1448 RGB32 bordered page must crop")
+    end
+    local t1 = os.clock()
+    for _ = 1, iters do
+        KaleidoManga.detectContentBBox(bb32, { is_bgr = true })
+    end
+    local ms_rgb32 = ((os.clock() - t1) * 1000) / iters
+    io.write(string.format("    [BENCH] detectContentBBox(1072x1448 RGB32): %.3f ms/page\n", ms_rgb32))
+    assert_true(ms_rgb32 < 2.0, string.format("Expected <2.0ms (RGB32) at 1072x1448, got %.3fms", ms_rgb32))
+end)
+
+--------------------------------------------------------------------------------
+-- 7. Adaptive Manga Black-Level & White-Point LUT Contrast tests & benchmark
+--------------------------------------------------------------------------------
+run_test("enhanceMangaContrastBB8: presets preserve 0/255, clip washed paper & faded ink, widen mid-grays", function()
+    -- Build a 256x1 ramp covering every 8-bit grayscale value [0..255]
+    local function runPresetOnRamp(preset)
+        local bb = MockBB.new(256, 1, MockBB.TYPE_BB8)
+        for v = 0, 255 do
+            bb:setPixel8(v, 0, v)
+        end
+        local _, applied = KaleidoManga.enhanceMangaContrastBB8(bb, preset)
+        return bb, applied
+    end
+
+    -- "off" is a no-op
+    local bb_off, app_off = runPresetOnRamp("off")
+    assert_eq(app_off, false, "'off' preset should not apply")
+    for v = 0, 255 do
+        assert_eq(bb_off:getPixel8(v, 0), v, "'off' leaves all values unchanged")
+    end
+
+    -- Active presets: subtle, crisp (default), deep_ink
+    local prev_sep = 60 -- original separation between 100 and 160
+    for _, preset in ipairs({ "subtle", "crisp", "deep_ink" }) do
+        local spec = KaleidoManga.CONTRAST_PRESETS[preset]
+        local bb, applied = runPresetOnRamp(preset)
+        assert_eq(applied, true, preset .. " preset must apply")
+
+        -- Pure black & pure white strictly preserved
+        assert_eq(bb:getPixel8(0, 0), 0, preset .. ": pure black 0 preserved")
+        assert_eq(bb:getPixel8(255, 0), 255, preset .. ": pure white 255 preserved")
+
+        -- Faded gray ink <= black_pt pushed to jet-black 0
+        assert_eq(bb:getPixel8(spec.black_pt, 0), 0, preset .. ": black_pt pushed to 0")
+        assert_eq(bb:getPixel8(math.max(0, spec.black_pt - 5), 0), 0, preset .. ": <black_pt pushed to 0")
+
+        -- Washed-out paper >= white_pt pushed to pure 255 white
+        assert_eq(bb:getPixel8(spec.white_pt, 0), 255, preset .. ": white_pt pushed to 255")
+        assert_eq(bb:getPixel8(math.min(255, spec.white_pt + 5), 0), 255, preset .. ": >white_pt pushed to 255")
+
+        -- Strictly monotonic LUT (no tonal inversions)
+        for v = 0, 254 do
+            assert_true(bb:getPixel8(v, 0) <= bb:getPixel8(v + 1, 0),
+                string.format("%s: non-monotonic at %d (%d > %d)", preset, v, bb:getPixel8(v, 0), bb:getPixel8(v + 1, 0)))
+        end
+
+        -- Mid-gray separation increases with stronger presets
+        local sep = bb:getPixel8(160, 0) - bb:getPixel8(100, 0)
+        assert_true(sep > prev_sep,
+            string.format("%s: expected mid-gray separation > %d, got %d", preset, prev_sep, sep))
+        prev_sep = sep
+    end
+
+    -- Non-BB8 buffer safely skipped
+    local bb32 = MockBB.new(16, 16, MockBB.TYPE_BBRGB32)
+    bb32:fillRGB(240, 240, 240, true)
+    local _, app32 = KaleidoManga.enhanceMangaContrastBB8(bb32, "crisp")
+    assert_eq(app32, false, "RGB32 buffer must be safely skipped")
+
+    -- Pure-Lua table fallback
+    local tbl = { 0, 18, 128, 240, 255 }
+    local lua_bb = { w = 5, h = 1, stride = 5, fmt = MockBB.TYPE_BB8, data = tbl }
+    local _, app_lua = KaleidoManga.enhanceMangaContrastBB8(lua_bb, "crisp")
+    assert_eq(app_lua, true, "Pure-Lua table fallback applies LUT")
+    assert_eq(tbl[1], 0, "Lua fallback 0 -> 0")
+    assert_eq(tbl[2], 0, "Lua fallback 18 (<24) -> 0")
+    assert_eq(tbl[4], 255, "Lua fallback 240 (>234) -> 255")
+    assert_eq(tbl[5], 255, "Lua fallback 255 -> 255")
+end)
+
+run_test("enhanceMangaContrastBB8: benchmark at 1072x1448 TYPE_BB8", function()
+    local w, h = 1072, 1448
+    local bb = MockBB.new(w, h, MockBB.TYPE_BB8)
+    ffi.fill(bb.data, w * h, 180)
+    -- Warm up JIT
+    for _ = 1, 3 do
+        KaleidoManga.enhanceMangaContrastBB8(bb, "crisp")
+    end
+    local iters = 20
+    local t0 = os.clock()
+    for _ = 1, iters do
+        KaleidoManga.enhanceMangaContrastBB8(bb, "crisp")
+    end
+    local ms_per_call = ((os.clock() - t0) * 1000) / iters
+    io.write(string.format("    [BENCH] enhanceMangaContrastBB8(1072x1448 BB8): %.3f ms/page\n", ms_per_call))
+    assert_true(ms_per_call < 5.0, string.format("Expected <5.0ms at 1072x1448, got %.3fms", ms_per_call))
+end)
+
+--------------------------------------------------------------------------------
+-- 8. Bidirectional Prefetch + Dual-Core Hint Burst (readerhinting.lua)
+--------------------------------------------------------------------------------
+run_test("ReaderHinting: bidirectional prefetch (page+1..+N & page-1), no_side_effects, dual-core burst", function()
+    local saved_defaults = _G.G_defaults
+    local saved_canvas = package.loaded["document/canvascontext"]
+    local saved_evlistener = package.loaded["ui/widget/eventlistener"]
+    local saved_hinting = package.loaded["apps/reader/modules/readerhinting"]
+
+    local cpu_calls = {}
+    local mock_canvas = {
+        device = true,
+        enableCPUCores = function(_, n)
+            table.insert(cpu_calls, n)
+        end,
+    }
+    local mock_evlistener = {
+        extend = function(_, tbl)
+            local cls = tbl or {}
+            cls.__index = cls
+            function cls:new(o)
+                o = setmetatable(o or {}, cls)
+                if o.init then o:init() end
+                return o
+            end
+            return cls
+        end,
+    }
+    _G.G_defaults = {
+        readSetting = function(_, k)
+            if k == "DHINTCOUNT" then return 2 end
+            return nil
+        end,
+    }
+    package.loaded["document/canvascontext"] = mock_canvas
+    package.loaded["ui/widget/eventlistener"] = mock_evlistener
+    package.loaded["apps/reader/modules/readerhinting"] = nil
+
+    local ok, err = pcall(function()
+        local ReaderHinting = require("apps/reader/modules/readerhinting")
+
+        local hinted_pages = {}
+        local zoom_calls = {}
+        local cached_set = {}
+        local burst_flags = {}
+
+        local doc = {
+            info = { number_of_pages = 10 },
+            isPageCached = function(_, p) return cached_set[p] == true end,
+            hintPage = function(self_doc, p)
+                table.insert(hinted_pages, p)
+                table.insert(burst_flags, self_doc._hint_burst_active == true)
+            end,
+        }
+        local rh = ReaderHinting:new{
+            view = {
+                hinting = true,
+                state = { page = 5, rotation = 0, gamma = 1.0, saturation = 1.0 },
+            },
+            document = doc,
+            zoom = {
+                getZoom = function(_, p, no_side_effects)
+                    table.insert(zoom_calls, { page = p, no_side_effects = no_side_effects })
+                    return 1.0
+                end,
+            },
+        }
+
+        -- Case 1: none cached -> hints 6, 7, 4 in one dual-core burst
+        rh:onHintPage()
+        assert_eq(#hinted_pages, 3, "Must hint page+1, page+2, and page-1")
+        assert_eq(hinted_pages[1], 6, "First hint is page+1")
+        assert_eq(hinted_pages[2], 7, "Second hint is page+2")
+        assert_eq(hinted_pages[3], 4, "Third hint is page-1 (backward prefetch)")
+        for i, zc in ipairs(zoom_calls) do
+            assert_eq(zc.no_side_effects, true, "getZoom call " .. i .. " must pass no_side_effects=true")
+        end
+        assert_eq(#cpu_calls, 2, "Dual-core burst toggles CPU cores ONCE (2 -> 1)")
+        assert_eq(cpu_calls[1], 2, "Burst enables 2 cores first")
+        assert_eq(cpu_calls[2], 1, "Burst restores 1 core after")
+        assert_eq(doc._hint_burst_active, nil, "_hint_burst_active cleared after burst")
+        assert_eq(burst_flags[1], true, "_hint_burst_active active during hintPage")
+
+        -- Case 2: page 6 & page 4 already cached -> only hints 7
+        hinted_pages, zoom_calls, cpu_calls = {}, {}, {}
+        cached_set = { [6] = true, [4] = true }
+        rh:onHintPage()
+        assert_eq(#hinted_pages, 1, "Only uncached page 7 hinted")
+        assert_eq(hinted_pages[1], 7, "Page 7 hinted")
+        assert_eq(#cpu_calls, 2, "Single burst for uncached page 7")
+
+        -- Case 3: all targets cached -> 0 hint calls, 0 CPU hotplug calls
+        hinted_pages, zoom_calls, cpu_calls = {}, {}, {}
+        cached_set = { [6] = true, [7] = true, [4] = true }
+        rh:onHintPage()
+        assert_eq(#hinted_pages, 0, "No hints when all adjacent pages cached")
+        assert_eq(#cpu_calls, 0, "No CPU core hotplug when all adjacent pages cached")
+
+        -- Case 4: page 1 boundary -> no page 0 hinted
+        hinted_pages, zoom_calls, cpu_calls, cached_set = {}, {}, {}, {}
+        rh.view.state.page = 1
+        rh:onHintPage()
+        assert_eq(#hinted_pages, 2, "Page 1 hints only pages 2 and 3")
+        assert_eq(hinted_pages[1], 2, "Page 1 first hint = 2")
+        assert_eq(hinted_pages[2], 3, "Page 1 second hint = 3")
+
+        -- Case 5: last page boundary -> hints page 9 (backward) only
+        hinted_pages, zoom_calls, cpu_calls, cached_set = {}, {}, {}, {}
+        rh.view.state.page = 10
+        rh:onHintPage()
+        assert_eq(#hinted_pages, 1, "Last page hints only page-1")
+        assert_eq(hinted_pages[1], 9, "Last page hints page 9")
+    end)
+
+    -- Restore globals & package cache
+    _G.G_defaults = saved_defaults
+    package.loaded["document/canvascontext"] = saved_canvas
+    package.loaded["ui/widget/eventlistener"] = saved_evlistener
+    package.loaded["apps/reader/modules/readerhinting"] = saved_hinting
+    if not ok then error(err) end
+end)
+
+--------------------------------------------------------------------------------
+-- 9. Spread Indicator (RTL/LTR) & Auto-Rotate Landscape Mode (readerpaging.lua)
+--------------------------------------------------------------------------------
+run_test("formatSpreadIndicator & ReaderPaging:getSpreadIndicatorText + auto-rotate mode", function()
+    -- Pure helper checks
+    assert_eq(KaleidoManga.formatSpreadIndicator(1, true),  "1/2 \u{25C0}", "RTL half 1")
+    assert_eq(KaleidoManga.formatSpreadIndicator(2, true),  "2/2 \u{25B6}", "RTL half 2")
+    assert_eq(KaleidoManga.formatSpreadIndicator(1, false), "1/2 \u{25B6}", "LTR half 1")
+    assert_eq(KaleidoManga.formatSpreadIndicator(2, false), "2/2 \u{25C0}", "LTR half 2")
+    assert_eq(KaleidoManga.isWideSpreadPage(2000, 1400), true,  "Wide spread page true")
+    assert_eq(KaleidoManga.isWideSpreadPage(1000, 1400), false, "Portrait page false")
+
+    -- Integration check on real ReaderPaging with lightweight stubs
+    local saved_globals = { G_defaults = _G.G_defaults, G_reader_settings = _G.G_reader_settings }
+    local stub_mods = {
+        "ui/bidi", "device", "ui/event", "ui/geometry",
+        "ui/widget/container/inputcontainer", "optmath", "ui/uimanager",
+        "logger", "util", "ui/time", "gettext", "apps/reader/modules/readerpaging",
+    }
+    local saved_mods = {}
+    for _, m in ipairs(stub_mods) do saved_mods[m] = package.loaded[m] end
+
+    local curr_rot = 0 -- DEVICE_ROTATED_UPRIGHT (portrait)
+    local rot_log = {}
+    local mock_screen = {
+        DEVICE_ROTATED_UPRIGHT = 0,
+        DEVICE_ROTATED_CLOCKWISE = 1,
+        DEVICE_ROTATED_UPSIDE_DOWN = 2,
+        DEVICE_ROTATED_COUNTER_CLOCKWISE = 3,
+        scaleBySize = function(_, v) return v end,
+        getSize = function()
+            if curr_rot % 2 == 1 then
+                return { w = 1448, h = 1072 }
+            end
+            return { w = 1072, h = 1448 }
+        end,
+        getRotationMode = function() return curr_rot end,
+        setRotationMode = function(_, r) curr_rot = r end,
+    }
+    _G.G_defaults = { readSetting = function() return 10 end }
+    _G.G_reader_settings = {
+        isTrue = function() return false end,
+        readSetting = function() return nil end,
+    }
+    package.loaded["ui/bidi"] = { mirroredUILayout = function() return false end }
+    package.loaded["device"] = { screen = mock_screen, input = {} }
+    package.loaded["ui/event"] = { new = function(_, name, ...) return { name = name, args = { ... } } end }
+    package.loaded["ui/geometry"] = { new = function(_, t) return t or {} end }
+    package.loaded["ui/widget/container/inputcontainer"] = {
+        extend = function(_, tbl)
+            local cls = tbl or {}
+            cls.__index = cls
+            function cls:new(o) return setmetatable(o or {}, cls) end
+            return cls
+        end,
+    }
+    package.loaded["optmath"] = {}
+    package.loaded["ui/uimanager"] = { setDirty = function() end }
+    package.loaded["logger"] = { dbg = function() end, warn = function() end, info = function() end }
+    package.loaded["util"] = {}
+    package.loaded["ui/time"] = { s = function(v) return v end, ms = function(v) return v end }
+    package.loaded["gettext"] = function(s) return s end
+    package.loaded["apps/reader/modules/readerpaging"] = nil
+
+    local ok, err = pcall(function()
+        local ReaderPaging = require("apps/reader/modules/readerpaging")
+        -- Page 1: portrait (1000x1400), Page 2: wide spread (2144x1448), Page 3: portrait (1000x1400)
+        local page_dims = {
+            [1] = { w = 1000, h = 1400 },
+            [2] = { w = 2144, h = 1448 },
+            [3] = { w = 1000, h = 1400 },
+        }
+        local view
+        view = {
+            page_scroll = false,
+            zoom_mode = "page",
+            inverse_reading_order = true, -- RTL
+            dimen = { w = 1072, h = 1448 },
+            dialog = {},
+            onSetRotationMode = function(_, mode, no_notif)
+                curr_rot = mode
+                view.dimen = mock_screen:getSize()
+                table.insert(rot_log, { mode = mode, no_notif = no_notif })
+            end,
+        }
+        local rp = ReaderPaging:new{
+            current_page = 2,
+            number_of_pages = 3,
+            zoom_mode = "page",
+            manga_split_spreads = true,
+            manga_spread_mode = "split",
+            _spread_half = 1,
+            view = view,
+            ui = {
+                document = {
+                    configurable = { text_wrap = 0, writing_direction = 1 },
+                    getNativePageDimensions = function(_, p) return page_dims[p] end,
+                },
+                handleEvent = function() end,
+            },
+        }
+
+        -- Split mode (default): RTL & LTR spread indicator
+        assert_eq(rp:getSpreadIndicatorText(), "1/2 \u{25C0}", "ReaderPaging RTL half 1 indicator")
+        rp._spread_half = 2
+        assert_eq(rp:getSpreadIndicatorText(), "2/2 \u{25B6}", "ReaderPaging RTL half 2 indicator")
+
+        view.inverse_reading_order = false
+        rp.ui.document.configurable.writing_direction = 0
+        rp._spread_half = 1
+        assert_eq(rp:getSpreadIndicatorText(), "1/2 \u{25B6}", "ReaderPaging LTR half 1 indicator")
+        rp._spread_half = 2
+        assert_eq(rp:getSpreadIndicatorText(), "2/2 \u{25C0}", "ReaderPaging LTR half 2 indicator")
+
+        -- Single portrait page returns nil indicator
+        assert_eq(rp:getSpreadIndicatorText(1), nil, "Single page returns nil indicator")
+
+        -- Full-spread override returns nil indicator
+        rp._full_spread_override_page = 2
+        assert_eq(rp:getSpreadIndicatorText(2), nil, "Full-spread override returns nil indicator")
+        rp._full_spread_override_page = nil
+
+        -- Switch to "rotate" mode while on spread page 2: auto-rotates Portrait (0) -> Landscape (1)
+        rp:setMangaSpreadMode("rotate")
+        assert_eq(rp:shouldSplitSpreadPage(2), false, "Rotate mode disables portrait splitting")
+        assert_eq(rp:getSpreadIndicatorText(2), nil, "Rotate mode returns nil split indicator")
+        assert_eq(curr_rot, 1, "Auto-rotated to Landscape (1) on wide spread")
+        assert_eq(rp._spread_auto_rotated_from, 0, "Saved previous Portrait (0) rotation")
+        assert_eq(rot_log[#rot_log].no_notif, true, "Auto-rotation suppresses toast spam")
+
+        -- Turn to portrait page 3: automatically restores Portrait (0)
+        rp:onPageUpdate(3)
+        assert_eq(curr_rot, 0, "Restored Portrait (0) on normal page")
+        assert_eq(rp._spread_auto_rotated_from, nil, "Cleared auto-rotate restore marker")
+
+        -- Turn back to wide spread page 2, then switch mode back to "split": restores Portrait (0)
+        rp:onPageUpdate(2)
+        assert_eq(curr_rot, 1, "Re-entered Landscape on spread page 2")
+        rp:setMangaSpreadMode("split")
+        assert_eq(curr_rot, 0, "Switching back to split mode restores Portrait (0)")
+        assert_eq(rp._spread_auto_rotated_from, nil, "Cleared marker on mode switch")
+
+        -- Manual Landscape untouched: if user is already in Landscape (1) before reaching spread
+        rp:setMangaSpreadMode("rotate")
+        rp:onPageUpdate(1)
+        curr_rot = 1
+        view.dimen = { w = 1448, h = 1072 }
+        rp:onPageUpdate(2)
+        assert_eq(rp._spread_auto_rotated_from, nil, "Manual landscape must not record auto-rotate")
+        rp:onPageUpdate(3)
+        assert_eq(curr_rot, 1, "Manual landscape remains untouched after leaving spread")
+    end)
+
+    -- Restore globals & package cache
+    _G.G_defaults = saved_globals.G_defaults
+    _G.G_reader_settings = saved_globals.G_reader_settings
+    for _, m in ipairs(stub_mods) do package.loaded[m] = saved_mods[m] end
+    if not ok then error(err) end
+end)
+
+--------------------------------------------------------------------------------
+-- 10. LuaJIT syntax & bytecode (`luajit -bl`) check on all owned Lua files
 --------------------------------------------------------------------------------
 local owned_files = {
     "frontend/ui/kaleido_manga.lua",
     "frontend/apps/reader/modules/readermanga.lua",
+    "frontend/apps/reader/modules/readerpaging.lua",
+    "frontend/apps/reader/modules/readerzooming.lua",
+    "frontend/apps/reader/modules/readerview.lua",
+    "frontend/apps/reader/modules/readerhinting.lua",
     "frontend/document/document.lua",
     "frontend/document/doccache.lua",
-    "frontend/apps/reader/modules/readerview.lua",
-    "frontend/apps/reader/modules/readerzooming.lua",
-    "frontend/apps/reader/modules/readerpaging.lua",
     "frontend/apps/reader/modules/readerhighlight.lua",
     "frontend/apps/reader/readerui.lua",
 }
 
 for _, rel in ipairs(owned_files) do
-    run_test("syntax check (loadfile): " .. rel, function()
+    run_test("syntax & bytecode check (loadfile + luajit -bl): " .. rel, function()
         local full_path = preader_root .. "/" .. rel
         local fn, err = loadfile(full_path)
         assert_true(fn ~= nil, "Syntax error in " .. full_path .. ": " .. tostring(err))
+        local cmd = string.format("luajit -bl %q >/dev/null 2>&1", full_path)
+        local rc = os.execute(cmd)
+        assert_true(rc == 0 or rc == true, "luajit -bl failed on " .. full_path)
     end)
 end
 

@@ -94,6 +94,168 @@ function SettingsMenu.buildMenuTable(plugin)
         dlg:onShowKeyboard()
     end
 
+    local function promptCfAccessClientId(touchmenu_instance)
+        local dlg
+        dlg = InputDialog:new{
+            title = _("Cloudflare Access Client ID"),
+            description = _("Optional CF-Access-Client-Id header for Zero Trust tunnels (masked)."),
+            input = s:get("cf_access_client_id", ""),
+            text_type = "password",
+            buttons = {{
+                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
+                {
+                    text = _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local val = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dlg)
+                        s:set("cf_access_client_id", val)
+                        s:save()
+                        plugin:rebuildClient()
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                },
+            }},
+        }
+        UIManager:show(dlg)
+        dlg:onShowKeyboard()
+    end
+
+    local function promptCfAccessClientSecret(touchmenu_instance)
+        local dlg
+        dlg = InputDialog:new{
+            title = _("Cloudflare Access Client Secret"),
+            description = _("Optional CF-Access-Client-Secret header for Zero Trust tunnels (masked, redacted from logs)."),
+            input = s:get("cf_access_client_secret", ""),
+            text_type = "password",
+            buttons = {{
+                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
+                {
+                    text = _("Save"),
+                    is_enter_default = true,
+                    callback = function()
+                        local val = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dlg)
+                        s:set("cf_access_client_secret", val)
+                        s:save()
+                        plugin:rebuildClient()
+                        if touchmenu_instance then touchmenu_instance:updateItems() end
+                    end,
+                },
+            }},
+        }
+        UIManager:show(dlg)
+        dlg:onShowKeyboard()
+    end
+
+    local function promptSaveProfile(touchmenu_instance)
+        local dlg
+        dlg = InputDialog:new{
+            title = _("Save Server Profile"),
+            description = _("Save current URL, API key, TLS, and Cloudflare Access headers (e.g. 'Home LAN' or 'Remote HTTPS')."),
+            input = s:getActiveProfileName() ~= "" and s:getActiveProfileName() or "Home LAN",
+            buttons = {{
+                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
+                {
+                    text = _("Save Profile"),
+                    is_enter_default = true,
+                    callback = function()
+                        local name = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dlg)
+                        if name == "" then
+                            UIManager:show(InfoMessage:new{ text = _("Profile name cannot be empty."), timeout = 2 })
+                            return
+                        end
+                        local ok, err = s:saveProfile(name)
+                        if ok then
+                            s:save()
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Saved server profile '%1'."), name),
+                                timeout = 2,
+                            })
+                            if touchmenu_instance then touchmenu_instance:updateItems() end
+                        else
+                            UIManager:show(InfoMessage:new{ text = tostring(err), timeout = 3 })
+                        end
+                    end,
+                },
+            }},
+        }
+        UIManager:show(dlg)
+        dlg:onShowKeyboard()
+    end
+
+    local function buildProfilesSubMenu()
+        local items = {}
+        local profiles = s:getProfiles()
+        local active = s:getActiveProfileName()
+
+        for _, prof in ipairs(profiles) do
+            local p = prof
+            items[#items + 1] = {
+                text = T(_("%1 (%2)"), p.name, p.server_url),
+                checked_func = function() return s:getActiveProfileName() == p.name end,
+                keep_menu_open = true,
+                callback = function(tm)
+                    local ok = s:switchProfile(p.name)
+                    if ok then
+                        s:save()
+                        plugin:rebuildClient()
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Switched Komga server to '%1'."), p.name),
+                            timeout = 2,
+                        })
+                        if tm then tm:updateItems() end
+                    end
+                end,
+            }
+        end
+
+        if #profiles == 0 then
+            items[#items + 1] = {
+                text = _("(No saved profiles yet)"),
+                enabled = false,
+            }
+        else
+            items[#items].separator = true
+        end
+
+        items[#items + 1] = {
+            text = _("Save Current Server as Profile…"),
+            keep_menu_open = true,
+            callback = promptSaveProfile,
+        }
+
+        if #profiles > 0 then
+            local del_items = {}
+            for _, prof in ipairs(profiles) do
+                local p = prof
+                del_items[#del_items + 1] = {
+                    text = T(_("Delete '%1'"), p.name),
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        UIManager:show(ConfirmBox:new{
+                            text = T(_("Delete saved server profile '%1'?"), p.name),
+                            ok_text = _("Delete"),
+                            ok_callback = function()
+                                s:deleteProfile(p.name)
+                                s:save()
+                                if tm then tm:updateItems() end
+                            end,
+                        })
+                    end,
+                }
+            end
+            items[#items + 1] = {
+                text = _("Delete Saved Profile"),
+                sub_item_table = del_items,
+            }
+        end
+
+        local _unused_active = active
+        return items
+    end
+
     local function promptBasicAuthKeyGen(touchmenu_instance)
         local url = s:get("server_url", "")
         if url == "" or url == "https://" or url == "http://" then
@@ -134,6 +296,8 @@ function SettingsMenu.buildMenuTable(plugin)
                                 base_url = url,
                                 allow_insecure_tls = s:get("allow_insecure_tls", false),
                                 ca_bundle_path = s:get("ca_bundle_path", ""),
+                                cf_access_client_id = s:get("cf_access_client_id", ""),
+                                cf_access_client_secret = s:get("cf_access_client_secret", ""),
                             }
                             local key, err = tmp_client:generateApiKey(user, pass, "PReader Komga Extension")
                             -- Explicitly drop local password reference
@@ -261,6 +425,15 @@ function SettingsMenu.buildMenuTable(plugin)
             end,
         },
         {
+            text_func = function()
+                local n = #plugin.cache:getSubscribedSeriesIds()
+                return T(_("★ Sync Subscriptions (%1 series)"), n)
+            end,
+            callback = function()
+                plugin:syncSubscriptions()
+            end,
+        },
+        {
             text = _("Downloaded / Offline Library"),
             callback = function()
                 plugin:showOfflineLibrary()
@@ -279,6 +452,14 @@ function SettingsMenu.buildMenuTable(plugin)
         {
             text = _("Server & Security"),
             sub_item_table = {
+                {
+                    text_func = function()
+                        local active = s:getActiveProfileName()
+                        return T(_("Server Profiles (%1)"), active ~= "" and active or _("Custom"))
+                    end,
+                    sub_item_table_func = buildProfilesSubMenu,
+                    separator = true,
+                },
                 {
                     text_func = function()
                         return T(_("Server URL: %1"), s:get("server_url", "https://"))
@@ -302,6 +483,21 @@ function SettingsMenu.buildMenuTable(plugin)
                     text = _("Test Connection"),
                     keep_menu_open = true,
                     callback = testConnection,
+                    separator = true,
+                },
+                {
+                    text_func = function()
+                        return T(_("CF-Access-Client-Id: %1"), maskKey(s:get("cf_access_client_id", "")))
+                    end,
+                    keep_menu_open = true,
+                    callback = promptCfAccessClientId,
+                },
+                {
+                    text_func = function()
+                        return T(_("CF-Access-Client-Secret: %1"), maskKey(s:get("cf_access_client_secret", "")))
+                    end,
+                    keep_menu_open = true,
+                    callback = promptCfAccessClientSecret,
                     separator = true,
                 },
                 {
@@ -372,6 +568,15 @@ function SettingsMenu.buildMenuTable(plugin)
                     end,
                     keep_menu_open = true,
                     callback = function(tm) spinSetting(_("Default Next-N Chapters"), "default_next_n", 1, 100, 1, tm) end,
+                },
+                {
+                    text_func = function()
+                        local mb = s:get("min_free_space_mb", 100)
+                        return mb > 0 and T(_("Low-Storage Guardrail: %1 MB min free"), mb)
+                            or _("Low-Storage Guardrail: Off")
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm) spinSetting(_("Minimum Free Space (MB, 0 = off)"), "min_free_space_mb", 0, 4096, 50, tm) end,
                 },
                 {
                     text = _("Auto-Disable Wi-Fi After Batch Download"),

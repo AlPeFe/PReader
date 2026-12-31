@@ -16,7 +16,7 @@ local function test(name, fn)
     end
 end
 
--- Stub minimal KOReader modules needed to load LuaSettings and socketutil standalone
+-- Stub minimal KOReader modules needed to load LuaSettings, socketutil, and httpasync standalone
 package.loaded["dump"] = function(t) return "return {}" end
 package.loaded["libs/libkoreader-lfs"] = {
     attributes = function(path, attr)
@@ -35,7 +35,9 @@ package.loaded["logger"] = {
     warn = function() end,
     err = function() end,
 }
-package.loaded["util"] = {}
+package.loaded["util"] = {
+    urlEncode = function(s) return s end,
+}
 
 -- 1. Test LuaSettings sandbox blocks arbitrary code execution AND bytecode chunks
 local LuaSettings = require("luasettings")
@@ -78,7 +80,7 @@ end)
 
 -- 2. Test socketutil TLS defaults, case-insensitive header redaction, and URL redaction
 package.loaded["device"] = { model = "Kobo_spaColour" }
-package.loaded["version"] = { getShortVersion = function() return "PReader-1.0" end }
+package.loaded["version"] = { getShortVersion = function() return "PReader-2.0" end }
 package.loaded["ffi/util"] = {
     template = function(fmt, ...)
         local args = { ... }
@@ -94,9 +96,122 @@ package.loaded["ltn12"] = {
     sink = { table = function(t) return function() return 1 end, t end, file = function() return function() return 1 end end },
     source = { string = function(s) return function() return s end end },
 }
-package.loaded["socket"] = { tcp = function() return { settimeout = function() end } end }
+
+-- Mock socket + ssl + socket.url for socketutil and httpasync redirect security tests
+local mock_requests = {}
+local mock_responses = {}
+
+local function make_mock_sock()
+    local s = {
+        sent = "",
+        resp_lines = nil,
+        resp_body = "",
+        line_idx = 1,
+        body_sent = false,
+    }
+    function s:settimeout() end
+    function s:connect(host, port)
+        self.host = host
+        self.port = port
+        return 1
+    end
+    function s:sni(host)
+        self.sni_host = host
+    end
+    function s:dohandshake()
+        return 1
+    end
+    function s:send(data, i)
+        self.sent = self.sent .. data:sub(i or 1)
+        return #data
+    end
+    function s:receive(pattern)
+        if not self.resp_lines then
+            table.insert(mock_requests, {
+                host = self.host,
+                port = self.port,
+                tls = self.is_tls == true,
+                raw = self.sent,
+            })
+            local resp = table.remove(mock_responses, 1) or {
+                lines = { "HTTP/1.1 200 OK", "Content-Length: 2", "" },
+                body = "OK",
+            }
+            self.resp_lines = resp.lines
+            self.resp_body = resp.body or ""
+        end
+        if pattern == "*l" then
+            local line = self.resp_lines[self.line_idx]
+            self.line_idx = self.line_idx + 1
+            return line
+        end
+        if not self.body_sent then
+            self.body_sent = true
+            return self.resp_body
+        end
+        return nil, "closed"
+    end
+    function s:close() end
+    return s
+end
+
+package.loaded["socket"] = {
+    tcp = function()
+        return make_mock_sock()
+    end,
+}
+
+package.loaded["ssl"] = {
+    wrap = function(sock, params)
+        sock.is_tls = true
+        sock.ssl_params = params
+        return sock
+    end,
+}
+
+package.loaded["socket.url"] = {
+    parse = function(url)
+        if type(url) ~= "string" then return nil end
+        local scheme, rest = url:match("^([a-zA-Z][a-zA-Z0-9+.-]*)://(.*)$")
+        if not scheme then return nil end
+        local authority, path_query = rest:match("^([^/]+)(/.*)$")
+        if not authority then
+            authority = rest
+            path_query = "/"
+        end
+        local host, port_str = authority:match("^([^:]+):(%d+)$")
+        if not host then host = authority end
+        local path, query = path_query:match("^([^?]*)%?(.*)$")
+        if not path then path = path_query end
+        return {
+            scheme = scheme:lower(),
+            host = host,
+            port = port_str and tonumber(port_str) or nil,
+            path = path,
+            query = query,
+        }
+    end,
+    build = function(parsed)
+        local port = parsed.port and (":" .. tostring(parsed.port)) or ""
+        local query = parsed.query and ("?" .. parsed.query) or ""
+        return string.format("%s://%s%s%s%s", parsed.scheme, parsed.host, port, parsed.path or "/", query)
+    end,
+    absolute = function(base, rel)
+        if rel:match("^[a-zA-Z][a-zA-Z0-9+.-]*://") then
+            return rel
+        end
+        local p = package.loaded["socket.url"].parse(base)
+        if not p then return rel end
+        local port = p.port and (":" .. tostring(p.port)) or ""
+        if rel:sub(1, 1) == "/" then
+            return string.format("%s://%s%s%s", p.scheme, p.host, port, rel)
+        end
+        return string.format("%s://%s%s/%s", p.scheme, p.host, port, rel)
+    end,
+}
 
 local socketutil = require("socketutil")
+local HttpAsync = require("httpasync")
 
 test("socketutil User-Agent rebranded to PReader", function()
     assert(socketutil.USER_AGENT:find("^PReader/"), "UA must start with PReader/: " .. tostring(socketutil.USER_AGENT))
@@ -116,7 +231,7 @@ test("socketutil enforces verify=peer and TLS 1.2+ options when CA bundle exists
     assert(insecure_reqt.verify == "none", "explicit opt-in allow_insecure must set verify=none")
 end)
 
-test("socketutil.redact_headers is case-insensitive and covers X-API-Key/Authorization/Cookie", function()
+test("socketutil.redact_headers covers X-API-Key, Authorization, Cookie, and CF-Access headers", function()
     local redacted = socketutil.redact_headers({
         ["X-API-Key"] = "super-secret-komga-key",
         ["Authorization"] = "Basic dXNlcjpwYXNz",
@@ -124,6 +239,8 @@ test("socketutil.redact_headers is case-insensitive and covers X-API-Key/Authori
         ["x-auth-key"] = "kosync-md5",
         ["Cookie"] = "SESSION=abc",
         ["Set-Cookie"] = "SESSION=xyz",
+        ["CF-Access-Client-Secret"] = "cf-secret-999",
+        ["cf-access-client-id"] = "cf-id-123.access",
         ["Accept"] = "application/json",
     })
     assert(redacted["X-API-Key"] == "REDACTED", "X-API-Key not redacted")
@@ -132,7 +249,28 @@ test("socketutil.redact_headers is case-insensitive and covers X-API-Key/Authori
     assert(redacted["x-auth-key"] == "REDACTED", "x-auth-key not redacted")
     assert(redacted["Cookie"] == "REDACTED", "Cookie not redacted")
     assert(redacted["Set-Cookie"] == "REDACTED", "Set-Cookie not redacted")
+    assert(redacted["CF-Access-Client-Secret"] == "REDACTED", "CF-Access-Client-Secret not redacted")
+    assert(redacted["cf-access-client-id"] == "REDACTED", "CF-Access-Client-Id not redacted")
     assert(redacted["Accept"] == "application/json", "Accept should stay intact")
+end)
+
+test("socketutil.redact_request redacts CF-Access properties and headers", function()
+    local r = socketutil.redact_request({
+        url = "https://bob:pw123@komga.example/api?token=abc",
+        password = "pw123",
+        cf_access_client_secret = "cf-sec",
+        cf_access_client_id = "cf-id",
+        headers = {
+            ["CF-Access-Client-Secret"] = "cf-sec-hdr",
+            ["CF-Access-Client-Id"] = "cf-id-hdr",
+        },
+    })
+    assert(r.password == "REDACTED", "password not redacted")
+    assert(r.cf_access_client_secret == "REDACTED", "cf_access_client_secret not redacted")
+    assert(r.cf_access_client_id == "REDACTED", "cf_access_client_id not redacted")
+    assert(r.headers["CF-Access-Client-Secret"] == "REDACTED", "header CF-Access-Client-Secret not redacted")
+    assert(r.headers["CF-Access-Client-Id"] == "REDACTED", "header CF-Access-Client-Id not redacted")
+    assert(not r.url:find("pw123", 1, true), "url password leaked")
 end)
 
 test("socketutil.redact_url strips userinfo and sensitive query params", function()
@@ -141,6 +279,162 @@ test("socketutil.redact_url strips userinfo and sensitive query params", functio
     assert(not u:find("SECRET123", 1, true), "api_key leaked in URL: " .. u)
     assert(not u:find("XYZ", 1, true), "token leaked in URL: " .. u)
     assert(u:find("page=1", 1, true), "non-sensitive query param should stay intact: " .. u)
+end)
+
+-- 3. Test httpasync redirect HTTPS->HTTP downgrade blocking & cross-origin auth stripping
+test("httpasync blocks HTTPS -> HTTP redirect downgrade", function()
+    mock_requests = {}
+    mock_responses = {
+        {
+            lines = {
+                "HTTP/1.1 302 Found",
+                "Location: http://komga.example/insecure-target",
+                "",
+            },
+            body = "",
+        },
+    }
+    local ok, err = HttpAsync.fetch_url("https://komga.example/api/v1/books/1/file", 0, {
+        ["X-API-Key"] = "komga-secret",
+        ["CF-Access-Client-Secret"] = "cf-secret",
+    })
+    assert(ok == false, "HTTPS -> HTTP downgrade redirect MUST fail")
+    assert(tostring(err):find("downgrade", 1, true), "expected downgrade error, got: " .. tostring(err))
+    assert(#mock_requests == 1, "must NOT issue second HTTP request on downgrade")
+end)
+
+test("httpasync strips auth & CF-Access headers on cross-origin redirect", function()
+    mock_requests = {}
+    mock_responses = {
+        {
+            lines = {
+                "HTTP/1.1 302 Found",
+                "Location: https://cdn.other-origin.example/chapter.cbz",
+                "",
+            },
+            body = "",
+        },
+        {
+            lines = {
+                "HTTP/1.1 200 OK",
+                "Content-Length: 4",
+                "",
+            },
+            body = "DATA",
+        },
+    }
+    local ok, body = HttpAsync.fetch_url("https://komga.example/api/v1/books/1/file", 0, {
+        ["Authorization"] = "Basic dXNlcjpwYXNz",
+        ["Cookie"] = "SESSION=secretcookie",
+        ["X-API-Key"] = "komga-api-secret",
+        ["CF-Access-Client-Secret"] = "cf-access-secret-val",
+        ["CF-Access-Client-Id"] = "cf-access-id-val",
+        ["Accept"] = "application/octet-stream",
+    })
+    assert(ok == true and body == "DATA", "expected successful cross-origin fetch")
+    assert(#mock_requests == 2, "expected 2 requests (origin + redirect)")
+    local first_raw = mock_requests[1].raw
+    local second_raw = mock_requests[2].raw
+    assert(first_raw:find("cf-access-secret-val", 1, true), "first request should include CF-Access-Client-Secret")
+    assert(not second_raw:find("dXNlcjpwYXNz", 1, true), "Authorization leaked on cross-origin redirect!")
+    assert(not second_raw:find("secretcookie", 1, true), "Cookie leaked on cross-origin redirect!")
+    assert(not second_raw:find("komga-api-secret", 1, true), "X-API-Key leaked on cross-origin redirect!")
+    assert(not second_raw:find("cf-access-secret-val", 1, true), "CF-Access-Client-Secret leaked on cross-origin redirect!")
+    assert(not second_raw:find("cf-access-id-val", 1, true), "CF-Access-Client-Id leaked on cross-origin redirect!")
+    assert(second_raw:find("Accept: application/octet-stream", 1, true), "non-sensitive Accept header should be preserved")
+end)
+
+test("httpasync preserves auth headers on same-origin HTTPS redirect", function()
+    mock_requests = {}
+    mock_responses = {
+        {
+            lines = {
+                "HTTP/1.1 301 Moved Permanently",
+                "Location: /api/v1/books/1/file?dl=1",
+                "",
+            },
+            body = "",
+        },
+        {
+            lines = {
+                "HTTP/1.1 200 OK",
+                "Content-Length: 2",
+                "",
+            },
+            body = "OK",
+        },
+    }
+    local ok, body = HttpAsync.fetch_url("https://komga.example/api/v1/books/1", 0, {
+        ["X-API-Key"] = "same-origin-key",
+        ["CF-Access-Client-Secret"] = "same-origin-cf-secret",
+    })
+    assert(ok == true and body == "OK", "expected successful same-origin redirect")
+    assert(#mock_requests == 2, "expected 2 requests")
+    assert(mock_requests[2].raw:find("same-origin-key", 1, true), "X-API-Key should be preserved on same-origin redirect")
+    assert(mock_requests[2].raw:find("same-origin-cf-secret", 1, true), "CF-Access-Client-Secret should be preserved on same-origin redirect")
+end)
+
+-- 4. Test build-kobo-clara-colour.py Zip Slip rejection & packaging self-test
+test("build-kobo-clara-colour.py rejects Zip Slip and passes integrity self-test", function()
+    local script = repo_root .. "/tools/build-kobo-clara-colour.py"
+    local cmd = string.format('python3 %q --verify-only --repo %q >/dev/null 2>&1', script, repo_root)
+    local rc = os.execute(cmd)
+    assert(rc == 0 or rc == true, "build-kobo-clara-colour.py --verify-only self-test failed (rc=" .. tostring(rc) .. ")")
+end)
+
+-- 5. Test Kobo koreader.sh crash-log sanitization & POSIX syntax
+test("platform/kobo/koreader.sh passes sh -n and redacts secrets in crash.log", function()
+    local koreader_sh = repo_root .. "/platform/kobo/koreader.sh"
+    local preader_sh = repo_root .. "/platform/kobo/preader.sh"
+    local rc_sh = os.execute(string.format('sh -n %q %q', koreader_sh, preader_sh))
+    assert(rc_sh == 0 or rc_sh == true, "sh -n failed on Kobo launcher scripts")
+
+    -- Extract and execute ko_sanitize_stream from koreader.sh on synthetic crash log lines
+    local sample = table.concat({
+        'X-API-Key: supersecret_api_key_99',
+        '["X-API-Key"] = "quoted_api_key_88",',
+        'Authorization: Basic dXNlcjpwYXNzd29yZA==',
+        'Authorization: Bearer jwt_secret_token_77',
+        'CF-Access-Client-Secret: cf_secret_66',
+        'CF-Access-Client-Id: cf_id_55.access',
+        'ERROR fetching https://alice:hunter2@komga.home:25600/api/v1/series',
+        'Normal stack trace: frontend/ui/kaleido_manga.lua:42: ok',
+    }, "\n") .. "\n"
+
+    local tmp_in = "/tmp/preader_test_crash_in.log"
+    local tmp_out = "/tmp/preader_test_crash_out.log"
+    local fi = assert(io.open(tmp_in, "wb"))
+    fi:write(sample)
+    fi:close()
+
+    local py_extract = string.format(
+        [[python3 -c '
+import re, subprocess, sys
+src = open(sys.argv[1]).read()
+m = re.search(r"ko_sanitize_stream\(\)\s*\{.*?\n\}", src, re.S)
+assert m, "ko_sanitize_stream function not found in koreader.sh"
+script = m.group(0) + "\nko_sanitize_stream < " + repr(sys.argv[2]) + " > " + repr(sys.argv[3]) + "\n"
+subprocess.check_call(["sh", "-c", script])
+' %q %q %q]],
+        koreader_sh, tmp_in, tmp_out
+    )
+    local rc_san = os.execute(py_extract)
+    assert(rc_san == 0 or rc_san == true, "ko_sanitize_stream failed to execute")
+
+    local fo = assert(io.open(tmp_out, "rb"))
+    local cleaned = fo:read("*a")
+    fo:close()
+    os.remove(tmp_in)
+    os.remove(tmp_out)
+
+    assert(not cleaned:find("supersecret_api_key_99", 1, true), "X-API-Key leaked: " .. cleaned)
+    assert(not cleaned:find("quoted_api_key_88", 1, true), "quoted X-API-Key leaked: " .. cleaned)
+    assert(not cleaned:find("dXNlcjpwYXNzd29yZA==", 1, true), "Basic auth leaked: " .. cleaned)
+    assert(not cleaned:find("jwt_secret_token_77", 1, true), "Bearer token leaked: " .. cleaned)
+    assert(not cleaned:find("cf_secret_66", 1, true), "CF-Access-Client-Secret leaked: " .. cleaned)
+    assert(not cleaned:find("cf_id_55.access", 1, true), "CF-Access-Client-Id leaked: " .. cleaned)
+    assert(not cleaned:find("hunter2", 1, true), "URL user:pass@ leaked: " .. cleaned)
+    assert(cleaned:find("frontend/ui/kaleido_manga.lua:42: ok", 1, true), "normal log line was corrupted: " .. cleaned)
 end)
 
 print(string.format("\nCore Security Tests: %d passed, %d failed", passed, failed))

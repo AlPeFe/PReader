@@ -527,7 +527,11 @@ function ReaderZooming:getZoom(pageno, no_side_effects)
     -- check if we're in bbox mode and work on bbox if that's the case
     local zoom
     local page_size = self.ui.document:getNativePageDimensions(pageno)
-    if not (self.zoom_mode and self.zoom_mode:match("^page") or self.ui.document.configurable.trim_page == 3) then
+    local smart_crop_active = G_reader_settings and G_reader_settings:isTrue("preader_smart_margin_crop")
+        and self.ui.document.getSmartCropBBox
+        and (self.zoom_mode == "page" or self.zoom_mode == "content")
+        and not (self.ui.document.configurable and self.ui.document.configurable.text_wrap == 1)
+    if smart_crop_active or not (self.zoom_mode and self.zoom_mode:match("^page") or self.ui.document.configurable.trim_page == 3) then
         local ubbox_dimen = self.ui.document:getUsedBBoxDimensions(pageno, 1)
         -- if bbox is larger than the native page dimension render the full page
         -- See discussion in koreader/koreader#970.

@@ -6,18 +6,35 @@
 local CacheStore = {}
 CacheStore.__index = CacheStore
 
-local CURRENT_VERSION = 1
+local CURRENT_VERSION = 2
 
 local function emptyState()
     return {
         version = CURRENT_VERSION,
         libraries = {},      -- [id] = { id, name }
         series = {},         -- [id] = { id, libraryId, title, readingDirection, booksCount, ... }
-        books = {},          -- [id] = { id, seriesId, libraryId, seriesTitle, name, title, number, sort, extension, mediaType, pagesCount, completed, inProgress, page, local_path, next_id, next_checked }
+        books = {},          -- [id] = { id, seriesId, libraryId, seriesTitle, name, title, number, sort, extension, mediaType, pagesCount, completed, inProgress, page, readDate, last_read_at, local_path, next_id, next_checked }
         path_to_book = {},   -- [local_path] = book_id
         dirty_progress = {}, -- [book_id] = { book_id, page, total_pages, completed, updated_at }
         download_queue = {}, -- array of serialized queue items
+        subscriptions = {},  -- [series_id] = { series_id, title, subscribed_at, last_synced_at }
     }
+end
+
+-- Parse ISO-8601 timestamp ("2026-01-02T12:00:00Z") into a comparable numeric epoch (best-effort, pure Lua).
+local function parseIsoTimestamp(iso)
+    if type(iso) ~= "string" or #iso < 19 then return 0 end
+    local y, mo, d, h, mi, s = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
+    if not y then return 0 end
+    local ok, ts = pcall(os.time, {
+        year = tonumber(y),
+        month = tonumber(mo),
+        day = tonumber(d),
+        hour = tonumber(h),
+        min = tonumber(mi),
+        sec = tonumber(s),
+    })
+    return (ok and type(ts) == "number") and ts or 0
 end
 
 local function isRegularFile(path)
@@ -135,6 +152,7 @@ function CacheStore:load()
         if type(loaded.path_to_book) == "table" then base.path_to_book = loaded.path_to_book end
         if type(loaded.dirty_progress) == "table" then base.dirty_progress = loaded.dirty_progress end
         if type(loaded.download_queue) == "table" then base.download_queue = loaded.download_queue end
+        if type(loaded.subscriptions) == "table" then base.subscriptions = loaded.subscriptions end
     end
     self.data = base
     self.dirty = false
@@ -249,6 +267,14 @@ end
 function CacheStore:recordBook(b)
     if type(b) ~= "table" or type(b.id) ~= "string" or b.id == "" then return end
     local prev = self.data.books[b.id] or {}
+    local read_date = (type(b.readProgress) == "table" and type(b.readProgress.readDate) == "string" and b.readProgress.readDate ~= "" and b.readProgress.readDate)
+        or (type(b.readDate) == "string" and b.readDate ~= "" and b.readDate)
+        or prev.readDate or ""
+    local parsed_read_ts = parseIsoTimestamp(read_date)
+    local prev_ts = tonumber(prev.last_read_at) or 0
+    local incoming_ts = tonumber(b.last_read_at) or 0
+    local last_read_at = math.max(prev_ts, incoming_ts, parsed_read_ts)
+
     local entry = {
         id = b.id,
         seriesId = (b.seriesId ~= nil and b.seriesId ~= "") and b.seriesId or (prev.seriesId or ""),
@@ -264,6 +290,8 @@ function CacheStore:recordBook(b)
         completed = (b.completed ~= nil) and (b.completed == true) or (prev.completed == true),
         inProgress = (b.inProgress ~= nil) and (b.inProgress == true) or (prev.inProgress == true),
         page = tonumber(b.page) or prev.page or 0,
+        readDate = read_date,
+        last_read_at = last_read_at,
         lastModified = (b.lastModified ~= nil and b.lastModified ~= "") and b.lastModified or (prev.lastModified or ""),
         oneshot = b.oneshot == true or prev.oneshot == true,
         local_path = b.local_path or prev.local_path,
@@ -393,13 +421,135 @@ function CacheStore:getNext(book_id)
     return nil
 end
 
-function CacheStore:updateBookProgress(book_id, page, completed)
+function CacheStore:updateBookProgress(book_id, page, completed, read_at)
     local entry = book_id and self.data.books[book_id]
     if not entry then return end
     entry.page = tonumber(page) or 0
     entry.completed = completed == true
     entry.inProgress = (not entry.completed) and entry.page > 0
+    if entry.page > 0 or entry.completed then
+        entry.last_read_at = tonumber(read_at) or os.time()
+    end
     self.dirty = true
+end
+
+function CacheStore:recordLastOpened(book_id, timestamp)
+    local entry = book_id and self.data.books[book_id]
+    if not entry then return false end
+    entry.last_read_at = tonumber(timestamp) or os.time()
+    self.dirty = true
+    return true
+end
+
+-- Return all cached books that have reading activity, sorted most-recently-read first.
+function CacheStore:getRecentReadBooks()
+    local list = {}
+    for _, b in pairs(self.data.books) do
+        local ts = tonumber(b.last_read_at) or 0
+        if b.inProgress or b.completed or ts > 0 or (type(b.readDate) == "string" and b.readDate ~= "") then
+            list[#list + 1] = b
+        end
+    end
+    table.sort(list, function(a, b)
+        local ta, tb = tonumber(a.last_read_at) or 0, tonumber(b.last_read_at) or 0
+        if ta ~= tb then return ta > tb end
+        local da, db = tostring(a.readDate or ""), tostring(b.readDate or "")
+        if da ~= db then return da > db end
+        local sa, sb = tonumber(a.sort) or 0, tonumber(b.sort) or 0
+        if sa ~= sb then return sa > sb end
+        return tostring(a.id) < tostring(b.id)
+    end)
+    return list
+end
+
+-- Series Subscriptions (persisted across restarts & metadata clears!)
+function CacheStore:subscribeSeries(series_id, series_meta)
+    if type(series_id) ~= "string" or series_id == "" then return false end
+    if type(series_meta) == "table" and series_meta.id == series_id then
+        self:recordSeries(series_meta)
+    end
+    local prev = self.data.subscriptions[series_id] or {}
+    local cached_s = self.data.series[series_id]
+    local title = (type(series_meta) == "table" and series_meta.title)
+        or (cached_s and cached_s.title)
+        or prev.title
+        or ""
+    self.data.subscriptions[series_id] = {
+        series_id = series_id,
+        title = title,
+        subscribed_at = tonumber(prev.subscribed_at) or os.time(),
+        last_synced_at = tonumber(prev.last_synced_at) or 0,
+    }
+    self.dirty = true
+    return true
+end
+
+function CacheStore:unsubscribeSeries(series_id)
+    if type(series_id) ~= "string" or series_id == "" then return false end
+    if self.data.subscriptions[series_id] ~= nil then
+        self.data.subscriptions[series_id] = nil
+        self.dirty = true
+        return true
+    end
+    return false
+end
+
+function CacheStore:isSubscribed(series_id)
+    if type(series_id) ~= "string" or series_id == "" then return false end
+    return self.data.subscriptions[series_id] ~= nil
+end
+
+function CacheStore:getSubscribedSeriesIds()
+    local entries = {}
+    for sid, sub in pairs(self.data.subscriptions) do
+        local s = self.data.series[sid]
+        entries[#entries + 1] = {
+            id = sid,
+            title = (s and s.title) or (type(sub) == "table" and sub.title) or sid,
+        }
+    end
+    table.sort(entries, function(a, b)
+        local ta, tb = (a.title or ""):lower(), (b.title or ""):lower()
+        if ta ~= tb then return ta < tb end
+        return a.id < b.id
+    end)
+    local ids = {}
+    for i, e in ipairs(entries) do
+        ids[i] = e.id
+    end
+    return ids
+end
+
+function CacheStore:getSubscribedSeries()
+    local ids = self:getSubscribedSeriesIds()
+    local out = {}
+    for _, sid in ipairs(ids) do
+        local s = self.data.series[sid]
+        local sub = self.data.subscriptions[sid]
+        if s then
+            out[#out + 1] = s
+        else
+            out[#out + 1] = {
+                id = sid,
+                title = (type(sub) == "table" and sub.title ~= "" and sub.title) or sid,
+                booksCount = 0,
+                booksReadCount = 0,
+                booksUnreadCount = 0,
+                booksInProgressCount = 0,
+            }
+        end
+    end
+    return out
+end
+
+function CacheStore:markSubscriptionSynced(series_id, timestamp)
+    local sub = series_id and self.data.subscriptions[series_id]
+    if type(sub) == "table" then
+        sub.last_synced_at = tonumber(timestamp) or os.time()
+        self.dirty = true
+        return true
+    end
+    return false
 end
 
 -- Offline Library discovery: returns series that have >= 1 downloaded file existing on disk,
@@ -418,6 +568,7 @@ function CacheStore:getDownloadedSeries()
                     libraryId = (cached_s and cached_s.libraryId) or b.libraryId or "",
                     readingDirection = (cached_s and cached_s.readingDirection) or "",
                     booksCount = (cached_s and cached_s.booksCount) or 0,
+                    booksReadCount = (cached_s and cached_s.booksReadCount) or 0,
                     booksUnreadCount = (cached_s and cached_s.booksUnreadCount) or 0,
                     booksInProgressCount = (cached_s and cached_s.booksInProgressCount) or 0,
                     lastModified = (cached_s and cached_s.lastModified) or "",

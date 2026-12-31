@@ -77,12 +77,18 @@ function KomgaListItem:init()
     local select_key = entry.select_id or entry.cover_id
     local is_selected = menu and menu.selected_ids and select_key and menu.selected_ids[select_key] == true
 
+    if entry.subscribed then
+        title_text = "★ " .. title_text
+    end
     if menu and menu.select_mode then
         title_text = (is_selected and "[✓] " or "[ ] ") .. title_text
     end
 
     local text_width = self.width - (LIST_LAYOUT.padding_h * 2)
     local cover_widget
+    local prog_ratio = tonumber(entry.progress_ratio)
+    local dl_ratio = tonumber(entry.download_ratio)
+    local show_bar = (prog_ratio ~= nil and prog_ratio > 0) or (dl_ratio ~= nil and dl_ratio > 0)
 
     if entry.cover_id and entry.cover_type then
         local cover_h = math.max(24, self.height - (LIST_LAYOUT.padding_v * 2) - LIST_LAYOUT.delimiter_h)
@@ -117,8 +123,19 @@ function KomgaListItem:init()
             }
         end
 
-        local check_badge = is_selected and createBadge("✓", {
-            font_size = 13,
+        local check_badge, check_w = nil, 0
+        if is_selected then
+            check_badge, check_w = createBadge("✓", {
+                font_size = 13,
+                square = true,
+                bold = true,
+                bg = Blitbuffer.COLOR_BLACK,
+                fg = Blitbuffer.COLOR_WHITE,
+            })
+        end
+
+        local sub_badge = entry.subscribed and createBadge("★", {
+            font_size = 12,
             square = true,
             bold = true,
             bg = Blitbuffer.COLOR_BLACK,
@@ -146,6 +163,11 @@ function KomgaListItem:init()
             if check_badge then
                 check_badge:paintTo(canvas, x + LIST_LAYOUT.badge_margin, y + LIST_LAYOUT.badge_margin)
             end
+            if sub_badge then
+                local sub_x = check_badge and (x + LIST_LAYOUT.badge_margin + check_w + math.max(2, Screen:scaleBySize(2)))
+                    or (x + LIST_LAYOUT.badge_margin)
+                sub_badge:paintTo(canvas, sub_x, y + LIST_LAYOUT.badge_margin)
+            end
             if dl_badge then
                 dl_badge:paintTo(canvas, x + cover_w - dl_w - LIST_LAYOUT.badge_margin, y + LIST_LAYOUT.badge_margin)
             end
@@ -172,6 +194,42 @@ function KomgaListItem:init()
             alignment = "left",
             fgcolor = Blitbuffer.COLOR_GRAY_3 or Blitbuffer.COLOR_BLACK,
         }
+    end
+
+    -- Crisp lightweight visual completion & download progress bar below subtitle
+    if show_bar then
+        local bar_w = math.max(40, math.floor(text_width * 0.72))
+        local bar_h = math.max(4, Screen:scaleBySize(5))
+        local bar_widget = FrameContainer:new{
+            bordersize = math.max(1, Screen:scaleBySize(1)),
+            color = Blitbuffer.COLOR_GRAY,
+            padding = 0,
+            margin = 0,
+            background = Blitbuffer.COLOR_WHITE,
+            dimen = Geom:new{ w = bar_w, h = bar_h + math.max(2, Screen:scaleBySize(2)) },
+            HorizontalSpan:new{ width = bar_w },
+        }
+        local orig_bar_paint = bar_widget.paintTo
+        bar_widget.paintTo = function(this, canvas, x, y)
+            orig_bar_paint(this, canvas, x, y)
+            local bw = math.max(1, Screen:scaleBySize(1))
+            local iw = math.max(0, bar_w - bw * 2)
+            local ih = math.max(2, bar_h)
+            if dl_ratio and dl_ratio > 0 then
+                local dl_w_px = math.min(iw, math.floor(iw * math.min(1, dl_ratio) + 0.5))
+                if dl_w_px > 0 then
+                    canvas:paintRect(x + bw, y + bw, dl_w_px, ih, Blitbuffer.COLOR_GRAY_9 or Blitbuffer.COLOR_GRAY)
+                end
+            end
+            if prog_ratio and prog_ratio > 0 then
+                local pr_w_px = math.min(iw, math.floor(iw * math.min(1, prog_ratio) + 0.5))
+                if pr_w_px > 0 then
+                    canvas:paintRect(x + bw, y + bw, pr_w_px, ih, Blitbuffer.COLOR_BLACK)
+                end
+            end
+        end
+        text_group_elements[#text_group_elements + 1] = VerticalSpan:new{ height = Screen:scaleBySize(4) }
+        text_group_elements[#text_group_elements + 1] = bar_widget
     end
 
     local row_elements = { align = "center" }

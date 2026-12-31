@@ -28,11 +28,15 @@ end
 local function statusLabel(item)
     local st = item.status or "pending"
     if st == "running" then
+        local speed_part = (type(item.speed_text) == "string" and item.speed_text ~= "")
+            and (" • " .. item.speed_text) or ""
+        local eta_part = (type(item.eta_text) == "string" and item.eta_text ~= "" and item.eta_text ~= "--")
+            and (" • ETA " .. item.eta_text) or ""
         if item.bytes_total and item.bytes_total > 0 then
             local pct = math.min(100, math.floor((item.bytes_downloaded or 0) * 100 / item.bytes_total))
-            return string.format("⬇ %d%% (%s)", pct, formatBytes(item.bytes_downloaded))
+            return string.format("⬇ %d%% (%s)%s%s", pct, formatBytes(item.bytes_downloaded), speed_part, eta_part)
         end
-        return "⬇ " .. formatBytes(item.bytes_downloaded)
+        return "⬇ " .. formatBytes(item.bytes_downloaded) .. speed_part
     elseif st == "pending" then
         return _("Queued")
     elseif st == "paused" then
