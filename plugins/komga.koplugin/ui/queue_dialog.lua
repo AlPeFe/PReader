@@ -12,8 +12,6 @@ local T = require("ffi/util").template
 local L10n = require("common/l10n")
 local _ = L10n.t
 
-local Screen = Device.screen
-
 local QueueDialog = {}
 
 local function formatBytes(bytes)
@@ -210,8 +208,8 @@ function QueueDialog.show(plugin)
         item_table = buildItems(),
         is_borderless = true,
         is_popout = false,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
+        width = Device.screen:getWidth(),
+        height = Device.screen:getHeight(),
         title_bar_left_icon = "appbar.menu",
         onLeftButtonTap = showActions,
         onMenuSelect = function(_self, item)

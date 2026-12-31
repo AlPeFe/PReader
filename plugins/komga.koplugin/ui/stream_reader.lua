@@ -27,8 +27,6 @@ local T = require("ffi/util").template
 local L10n = require("common/l10n")
 local _ = L10n.t
 
-local Screen = Device.screen
-
 local StreamReader = InputContainer:extend{
     plugin = nil,
     book = nil,
@@ -41,7 +39,7 @@ local StreamReader = InputContainer:extend{
 }
 
 function StreamReader:init()
-    self.dimen = Screen:getSize()
+    self.dimen = Device.screen:getSize()
     self.covers_fullscreen = true
     self.total_pages = type(self.pages) == "table" and #self.pages or 0
     self.current_page = math.max(1, math.min(self.total_pages, tonumber(self.current_page) or 1))
@@ -168,6 +166,7 @@ function StreamReader:showPage(page_num, is_initial)
     end
 
     self.current_page = target
+    local Screen = Device.screen
     local sw, sh = Screen:getWidth(), Screen:getHeight()
 
     local img = ImageWidget:new{
@@ -269,7 +268,7 @@ end
 
 function StreamReader:onStreamTap(_arg, ges)
     if not ges or not ges.pos then return false end
-    local sw = Screen:getWidth()
+    local sw = Device.screen:getWidth()
     local x = ges.pos.x
     if x < sw * 0.35 then
         if self.is_rtl then self:nextPage() else self:prevPage() end

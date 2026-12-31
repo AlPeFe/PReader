@@ -21,8 +21,6 @@ local KomgaParse = require("api/komga_parse")
 local DownloadPath = require("domain/download_path")
 local Selection = require("domain/selection")
 
-local Screen = Device.screen
-
 local ChapterPicker = {}
 
 local function formatChapterSubtitle(book, is_downloaded)
@@ -527,8 +525,8 @@ function ChapterPicker.show(plugin, opts)
             item_table = buildEntries(),
             is_borderless = true,
             is_popout = false,
-            width = Screen:getWidth(),
-            height = Screen:getHeight(),
+            width = Device.screen:getWidth(),
+            height = Device.screen:getHeight(),
             columns = plugin.settings:get("grid_columns", 3),
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),

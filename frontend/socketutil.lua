@@ -19,8 +19,12 @@ local socketutil = {
 
 --- Builds a sensible UserAgent that fits Wikipedia's UA policy <https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy>
 local socket_ua = http.USERAGENT
+local ok_ver, short_ver = pcall(function() return Version:getShortVersion() end)
+if not ok_ver or type(short_ver) ~= "string" or short_ver == "" then
+    short_ver = "3.0.0"
+end
 socketutil.USER_AGENT = T("PReader/%1 (%2; %3; %4; https://github.com/AlPeFe/PReader) %5",
-    Version:getShortVersion(), Device.model, jit.os, jit.arch, socket_ua:gsub(" ", "/"))
+    short_ver, Device.model, jit.os, jit.arch, socket_ua:gsub(" ", "/"))
 -- Monkey-patch it in LuaSocket, as it already takes care of inserting the appropriate header to its requests.
 http.USERAGENT = socketutil.USER_AGENT
 

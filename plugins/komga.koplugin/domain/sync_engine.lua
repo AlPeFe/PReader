@@ -82,7 +82,8 @@ function SyncEngine:bindBookToFile(filepath, book, series_title)
 
     pcall(function()
         local writer_only = self.settings and self.settings:get("writers_only_authors", false)
-        local custom_ds = DocSettings.openSettingsFile and DocSettings:openSettingsFile(filepath)
+        local meta_file = DocSettings.findCustomMetadataFile and DocSettings:findCustomMetadataFile(filepath) or nil
+        local custom_ds = DocSettings.openSettingsFile and DocSettings.openSettingsFile(meta_file)
         if not custom_ds then return end
 
         local custom_props = custom_ds:readSetting("custom_props") or {}
@@ -140,10 +141,13 @@ function SyncEngine:getBookIdForFile(filepath)
 
     local found_id = nil
     pcall(function()
-        if DocSettings.openSettingsFile then
-            local cds = DocSettings:openSettingsFile(filepath)
-            if cds then
-                found_id = cds:readSetting("komga_book_id") or cds:readSetting("komga_id")
+        if DocSettings.openSettingsFile and DocSettings.findCustomMetadataFile then
+            local meta_file = DocSettings:findCustomMetadataFile(filepath)
+            if meta_file then
+                local cds = DocSettings.openSettingsFile(meta_file)
+                if cds then
+                    found_id = cds:readSetting("komga_book_id") or cds:readSetting("komga_id")
+                end
             end
         end
         if (not found_id or found_id == "") and DocSettings.hasSidecarFile and DocSettings:hasSidecarFile(filepath) then
@@ -172,12 +176,19 @@ function SyncEngine:unlinkFile(filepath)
         self.cache:flush()
     end
     local DocSettings = tryDocSettings()
-    if DocSettings and DocSettings.openSettingsFile then
+    if DocSettings and DocSettings.openSettingsFile and DocSettings.findCustomMetadataFile then
         pcall(function()
-            local cds = DocSettings:openSettingsFile(filepath)
-            if cds then
-                cds:saveSetting("komga_book_id", nil)
-                if cds.flush then cds:flush() end
+            local meta_file = DocSettings:findCustomMetadataFile(filepath)
+            if meta_file then
+                local cds = DocSettings.openSettingsFile(meta_file)
+                if cds then
+                    cds:saveSetting("komga_book_id", nil)
+                    if cds.flushCustomMetadata then
+                        cds:flushCustomMetadata(filepath)
+                    elseif cds.flush then
+                        cds:flush()
+                    end
+                end
             end
         end)
     end

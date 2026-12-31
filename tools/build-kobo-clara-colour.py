@@ -82,8 +82,11 @@ def get_git_rev(repo_dir: Path, suffix: str) -> str:
             text=True,
         ).strip()
     except Exception:
-        sha = "dev"
-    return f"PReader-3.0.0-{sha}_{suffix}"
+        sha = "0000000"
+    # Must match KOReader's frontend/version.lua regex:
+    #   v(%d%d%d%d)%.(%d%d)%.?(%d?%d?)-?(%d*)  and  -%d*-g(%x*)[%d_%-]*  and  _([a-z][^_]*)
+    # so Version:getShortVersion(), getNormalizedVersion(), and getCurrentPlatform() never return nil/crash.
+    return f"v2026.07.3-PReader-0-g{sha}_{suffix}"
 
 
 def compute_sha256(file_path: Path) -> str:
@@ -204,6 +207,11 @@ def verify_package(zip_path: Path, install_folder: Optional[str] = None) -> dict
             raise RuntimeError(f"kfmon/config/preader.ini does not reference {expected_launcher}")
         if "reboot_on_exit=false" not in kfmon_text:
             raise RuntimeError("kfmon/config/preader.ini is missing reboot_on_exit=false")
+
+        # Ensure git-rev matches KOReader frontend/version.lua vYYYY.MM parser
+        git_rev_text = zf.read(f"{install_folder}/git-rev").decode("utf-8", errors="replace").strip()
+        if not (len(git_rev_text) >= 8 and git_rev_text[0] == "v" and git_rev_text[1:5].isdigit() and git_rev_text[5] == "." and git_rev_text[6:8].isdigit()):
+            raise RuntimeError(f"git-rev '{git_rev_text}' does not match KOReader vYYYY.MM format required by frontend/version.lua")
 
     digest = compute_sha256(zip_path)
     return {

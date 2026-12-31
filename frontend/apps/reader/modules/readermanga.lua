@@ -11,7 +11,6 @@ Provides:
 --]]
 
 local Device = require("device")
-local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local KaleidoManga = require("ui/kaleido_manga")
@@ -27,21 +26,21 @@ local ReaderManga = InputContainer:extend{
     _webtoon_override_set = false,
     DERAINBOW_MODES = { "off", "balanced", "strong" },
     DERAINBOW_LABELS = {
-        off = _("Off"),
-        balanced = _("Balanced"),
-        strong = _("Strong"),
+        off = "Off",
+        balanced = "Balanced",
+        strong = "Strong",
     },
     CONTRAST_PRESETS = { "off", "subtle", "crisp", "deep_ink" },
     CONTRAST_LABELS = {
-        off = _("Off"),
-        subtle = _("Subtle"),
-        crisp = _("Crisp"),
-        deep_ink = _("Deep Ink"),
+        off = "Off",
+        subtle = "Subtle",
+        crisp = "Crisp",
+        deep_ink = "Deep Ink",
     },
     SPREAD_MODES = { "split", "rotate" },
     SPREAD_MODE_LABELS = {
-        split = _("Split in Portrait"),
-        rotate = _("Auto-rotate to Landscape"),
+        split = "Split in Portrait",
+        rotate = "Auto-rotate to Landscape",
     },
     SATURATION_PRESETS = { 1.0, 1.15, 1.28, 1.40, 1.55 },
 }
@@ -54,6 +53,12 @@ function ReaderManga:init()
 end
 
 function ReaderManga:onDispatcherRegisterActions()
+    -- Require dispatcher lazily here (never at module top-level!) to avoid
+    -- circular require loops during ReaderUI / FileManager startup.
+    local ok, Dispatcher = pcall(require, "dispatcher")
+    if not ok or not Dispatcher or not Dispatcher.registerAction then
+        return
+    end
     Dispatcher:registerAction("preader_toggle_manga_mode", {
         category = "none",
         event = "ToggleMangaMode",
@@ -443,7 +448,7 @@ function ReaderManga:setDerainbowMode(mode)
     end
     G_reader_settings:saveSetting("preader_kaleido_derainbow_mode", mode)
     self:_invalidateAndRedraw()
-    Notification:notify(T(_("Anti-Rainbow Screentone Filter: %1"), self.DERAINBOW_LABELS[mode]))
+    Notification:notify(T(_("Anti-Rainbow Screentone Filter: %1"), _(self.DERAINBOW_LABELS[mode])))
 end
 
 function ReaderManga:onCycleDerainbowMode()
@@ -474,7 +479,7 @@ function ReaderManga:setMangaContrastPreset(preset)
     end
     G_reader_settings:saveSetting("preader_manga_contrast_preset", preset)
     self:_invalidateAndRedraw()
-    Notification:notify(T(_("Manga Contrast LUT: %1"), self.CONTRAST_LABELS[preset]))
+    Notification:notify(T(_("Manga Contrast LUT: %1"), _(self.CONTRAST_LABELS[preset])))
 end
 
 function ReaderManga:onCycleMangaContrast()
@@ -523,7 +528,7 @@ function ReaderManga:setSpreadMode(mode)
     if self.ui.paging and self.ui.paging.setMangaSpreadMode then
         self.ui.paging:setMangaSpreadMode(mode)
     end
-    Notification:notify(T(_("Wide spread mode: %1"), self.SPREAD_MODE_LABELS[mode]))
+    Notification:notify(T(_("Wide spread mode: %1"), _(self.SPREAD_MODE_LABELS[mode])))
 end
 
 function ReaderManga:onToggleSpreadMode()
@@ -547,7 +552,7 @@ function ReaderManga:_buildDerainbowSubmenu()
     local items = {}
     for _, mode in ipairs(self.DERAINBOW_MODES) do
         table.insert(items, {
-            text = self.DERAINBOW_LABELS[mode],
+            text = _(self.DERAINBOW_LABELS[mode]),
             checked_func = function()
                 return self:getDerainbowMode() == mode
             end,
@@ -564,8 +569,8 @@ function ReaderManga:_buildContrastSubmenu()
     local items = {}
     for _, preset in ipairs(self.CONTRAST_PRESETS) do
         local label = (preset == KaleidoManga.DEFAULT_CONTRAST_PRESET)
-            and (self.CONTRAST_LABELS[preset] .. " (" .. _("Default") .. ")")
-            or self.CONTRAST_LABELS[preset]
+            and (_(self.CONTRAST_LABELS[preset]) .. " (" .. _("Default") .. ")")
+            or _(self.CONTRAST_LABELS[preset])
         table.insert(items, {
             text = label,
             checked_func = function()
@@ -668,7 +673,7 @@ function ReaderManga:addToMainMenu(menu_items)
         },
         {
             text_func = function()
-                return T(_("Wide spread mode: %1"), self.SPREAD_MODE_LABELS[self:getSpreadMode()])
+                return T(_("Wide spread mode: %1"), _(self.SPREAD_MODE_LABELS[self:getSpreadMode()]))
             end,
             enabled_func = function()
                 return self.ui.paging and self.ui.paging.manga_split_spreads
@@ -694,7 +699,7 @@ function ReaderManga:addToMainMenu(menu_items)
             end,
         },
         {
-            text = _("Show spread half indicator (1/2 \u{25C0})"),
+            text = _("Show spread half indicator (1/2 ◀)"),
             enabled_func = function()
                 return self.ui.paging
                     and self.ui.paging.manga_split_spreads
@@ -739,7 +744,7 @@ function ReaderManga:addToMainMenu(menu_items)
         },
         {
             text_func = function()
-                return T(_("Manga Contrast LUT: %1"), self.CONTRAST_LABELS[self:getMangaContrastPreset()])
+                return T(_("Manga Contrast LUT: %1"), _(self.CONTRAST_LABELS[self:getMangaContrastPreset()]))
             end,
             enabled_func = function()
                 return is_color_device
@@ -750,7 +755,7 @@ function ReaderManga:addToMainMenu(menu_items)
         },
         {
             text_func = function()
-                return T(_("Anti-Rainbow Screentone Filter: %1"), self.DERAINBOW_LABELS[self:getDerainbowMode()])
+                return T(_("Anti-Rainbow Screentone Filter: %1"), _(self.DERAINBOW_LABELS[self:getDerainbowMode()]))
             end,
             enabled_func = function()
                 return is_color_device and G_reader_settings:nilOrTrue("preader_kaleido_smart_mode")

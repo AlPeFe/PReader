@@ -24,19 +24,25 @@ local VerticalSpan = require("ui/widget/verticalspan")
 local L10n = require("common/l10n")
 local _ = L10n.t
 
-local Screen = Device.screen
+local function getScreen()
+    return Device.screen
+end
 
-local GRID_LAYOUT = {
-    padding = Screen:scaleBySize(6),
-    cover_text_gap = Screen:scaleBySize(6),
-    text_height = Screen:scaleBySize(44),
-    badge_margin = Screen:scaleBySize(4),
-}
+local function getGridLayout()
+    local Screen = getScreen()
+    return {
+        padding = Screen:scaleBySize(6),
+        cover_text_gap = Screen:scaleBySize(6),
+        text_height = Screen:scaleBySize(44),
+        badge_margin = Screen:scaleBySize(4),
+    }
+end
 
 -- Cached font metric table: avoids creating 5 TextBoxWidgets per tile on every page turn!
 local FONT_METRICS_CACHE = {}
 
 local function pickTitleFace(text, box_width, max_height)
+    local Screen = getScreen()
     local len = type(text) == "string" and #text or 0
     local bucket = math.floor(len / 8)
     local cache_key = string.format("%d:%d:%d", math.floor(box_width), math.floor(max_height), bucket)
@@ -63,6 +69,7 @@ local function pickTitleFace(text, box_width, max_height)
 end
 
 local function createBadge(text, opts)
+    local Screen = getScreen()
     opts = opts or {}
     local font_size = opts.font_size or 11
     local text_len = #tostring(text)
@@ -102,6 +109,8 @@ local KomgaGridItem = InputContainer:extend{
 }
 
 function KomgaGridItem:init()
+    local Screen = getScreen()
+    local GRID_LAYOUT = getGridLayout()
     self.dimen = Geom:new{ w = self.width, h = self.height }
     self.ges_events = {
         TapSelect = { GestureRange:new{ ges = "tap", range = self.dimen } },

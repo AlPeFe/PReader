@@ -107,6 +107,7 @@ function SeriesView.show(plugin, card, on_close_refresh)
             end
 
             entries[#entries + 1] = {
+                text = title_str,
                 title = title_str,
                 subtitle = table.concat(sub_parts, "  •  "),
                 format_badge = (item.ext or "CBZ"):upper(),

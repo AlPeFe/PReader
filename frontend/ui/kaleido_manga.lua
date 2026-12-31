@@ -870,9 +870,9 @@ end
 function KaleidoManga.formatSpreadIndicator(half, is_rtl)
     half = (half == 2) and 2 or 1
     if is_rtl then
-        return half == 1 and "1/2 \u{25C0}" or "2/2 \u{25B6}"
+        return half == 1 and "1/2 ◀" or "2/2 ▶"
     else
-        return half == 1 and "1/2 \u{25B6}" or "2/2 \u{25C0}"
+        return half == 1 and "1/2 ▶" or "2/2 ◀"
     end
 end
 

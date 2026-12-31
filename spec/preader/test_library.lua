@@ -861,14 +861,13 @@ test("Static/Bytecode: luajit -bl compiles EVERY file in library.koplugin", func
     end
 end)
 
-test("Static/Security: ZERO dofile() & ALL internal lib_* require() strictly at top level", function()
+test("Static/Security: ZERO dofile(), NO top-level require('dispatcher'), & ALL internal lib_* require() at top level", function()
     for _, rel in ipairs(ALL_PLUGIN_FILES) do
         local full = plugin_root .. "/" .. rel
         local fh = assert(io.open(full, "rb"))
         local src = fh:read("*a")
         fh:close()
 
-        -- Strip line comments before checking
         assert(not src:find("[^%w_]dofile%s*%("), "Forbidden dofile() found in " .. rel)
 
         local seen_function = false
@@ -883,6 +882,10 @@ test("Static/Security: ZERO dofile() & ALL internal lib_* require() strictly at 
             if req_mod and seen_function then
                 error(string.format("Lazy internal require(%q) inside function at %s:%d", req_mod, rel, line_no))
             end
+            -- Verify ZERO top-level require("dispatcher") to prevent circular require during PluginLoader boot!
+            if not seen_function and code:match('require%s*%(?%s*["\']dispatcher["\']') then
+                error(string.format("Top-level require('dispatcher') forbidden at %s:%d (circular require risk)", rel, line_no))
+            end
             -- Also verify ZERO unprefixed collision requires to komga subdirs (common/, domain/, storage/)
             local any_req = code:match('require%s*%(?%s*["\']([^"\']+)["\']')
             if any_req and (
@@ -893,6 +896,138 @@ test("Static/Security: ZERO dofile() & ALL internal lib_* require() strictly at 
                 error(string.format("Colliding module require(%q) in %s:%d", any_req, rel, line_no))
             end
         end
+    end
+end)
+
+test("PluginLoader boot simulation: main.lua loads, restores package.path, and initializes in FileManager & ReaderUI modes", function()
+    local saved_path = package.path
+    local stub_mods = {}
+    local function stub(name, mod)
+        stub_mods[name] = package.loaded[name]
+        package.loaded[name] = mod
+    end
+
+    local fake_screen = {
+        scaleBySize = function(_, n) return n end,
+        getWidth = function() return 1072 end,
+        getHeight = function() return 1448 end,
+    }
+    local function makeWidgetClass()
+        local cls = {}
+        cls.__index = cls
+        function cls:extend(o)
+            o = o or {}
+            setmetatable(o, self)
+            o.__index = o
+            return o
+        end
+        function cls:new(o)
+            o = o or {}
+            setmetatable(o, self)
+            if o.init then o:init() end
+            return o
+        end
+        return cls
+    end
+    local registered_actions = {}
+    local next_ticks = {}
+
+    stub("device", { screen = fake_screen, home_dir = "/tmp" })
+    stub("ffi/blitbuffer", {
+        COLOR_WHITE = 1, COLOR_BLACK = 0, COLOR_GRAY = 2,
+        COLOR_LIGHT_GRAY = 3, COLOR_DARK_GRAY = 4, COLOR_GRAY_E = 5,
+    })
+    stub("ui/geometry", makeWidgetClass())
+    stub("ui/gesturerange", makeWidgetClass())
+    stub("ui/font", { getFace = function() return {} end })
+    stub("ui/uimanager", {
+        show = function() end,
+        close = function() end,
+        setDirty = function() end,
+        nextTick = function(_, fn) next_ticks[#next_ticks + 1] = fn end,
+    })
+    stub("ui/trapper", { wrap = function(_, fn) fn() end, info = function() end, clear = function() end })
+    stub("logger", { dbg = function() end, info = function() end, warn = function() end, err = function() end })
+    stub("dispatcher", {
+        registerAction = function(_, name, spec) registered_actions[name] = spec end,
+    })
+    stub("datastorage", {
+        getSettingsDir = function() return "/tmp/preader_boot_sim_settings" end,
+        getCacheDir = function() return "/tmp/preader_boot_sim_cache" end,
+        getDataDir = function() return "/tmp/preader_boot_sim_data" end,
+    })
+    stub("luasettings", {
+        open = function()
+            local store = {}
+            return {
+                readSetting = function(_, k) return store[k] end,
+                saveSetting = function(_, k, v) store[k] = v end,
+                flush = function() end,
+            }
+        end,
+    })
+    for _, wname in ipairs({
+        "ui/widget/container/widgetcontainer",
+        "ui/widget/container/centercontainer",
+        "ui/widget/container/framecontainer",
+        "ui/widget/container/inputcontainer",
+        "ui/widget/horizontalgroup",
+        "ui/widget/horizontalspan",
+        "ui/widget/verticalgroup",
+        "ui/widget/verticalspan",
+        "ui/widget/imagewidget",
+        "ui/widget/linewidget",
+        "ui/widget/menu",
+        "ui/widget/textboxwidget",
+        "ui/widget/textwidget",
+        "ui/widget/textviewer",
+        "ui/widget/button",
+        "ui/widget/buttondialog",
+        "ui/widget/confirmbox",
+        "ui/widget/infomessage",
+        "ui/widget/inputdialog",
+        "ui/widget/pathchooser",
+        "ui/widget/spinwidget",
+    }) do
+        stub(wname, makeWidgetClass())
+    end
+
+    -- Simulate exact PluginLoader behavior: prepend plugin_root, load main.lua, then RESTORE package.path!
+    package.path = plugin_root .. "/?.lua;" .. saved_path
+    local VisualLibrary = assert(loadfile(plugin_root .. "/main.lua"))()
+    package.path = saved_path
+
+    -- 1. FileManager mode (ui.document == nil, ui.file_chooser ~= nil)
+    local fm_menu_items = {}
+    local fm_plugin = VisualLibrary:new{
+        ui = {
+            file_chooser = {},
+            menu = {
+                registerToMainMenu = function(_, p) p:addToMainMenu(fm_menu_items) end,
+            },
+        },
+    }
+    assert(fm_menu_items.preader_library ~= nil, "Registered menu_items.preader_library in FileManager")
+    assert(type(fm_menu_items.preader_library.sub_item_table_func()) == "table", "Settings submenu builds cleanly after package.path restore")
+    assert(registered_actions.preader_open_library ~= nil, "Dispatcher registered preader_open_library")
+    assert(registered_actions.preader_scan_library ~= nil, "Dispatcher registered preader_scan_library")
+
+    -- 2. ReaderUI mode (ui.document ~= nil, ui.file_chooser == nil)
+    local rd_menu_items = {}
+    local rd_plugin = VisualLibrary:new{
+        ui = {
+            document = { file = "/tmp/nonexistent.cbz" },
+            menu = {
+                registerToMainMenu = function(_, p) p:addToMainMenu(rd_menu_items) end,
+            },
+        },
+    }
+    assert(rd_menu_items.preader_library ~= nil, "Registered menu_items.preader_library in ReaderUI")
+    rd_plugin:onCloseDocument() -- must not crash
+
+    -- Restore package.loaded
+    for k, prev in pairs(stub_mods) do
+        package.loaded[k] = prev
     end
 end)
 

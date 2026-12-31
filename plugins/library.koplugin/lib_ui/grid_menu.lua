@@ -157,14 +157,18 @@ function LibraryGridItem:init()
 
     local cover_widget
     if cover_path then
-        cover_widget = ImageWidget:new{
+        local ok_img, img = pcall(ImageWidget.new, ImageWidget, {
             file = cover_path,
             width = cover_w,
             height = cover_h,
             scale_factor = 0,
             alpha = true,
-        }
-    else
+        })
+        if ok_img and img then
+            cover_widget = img
+        end
+    end
+    if not cover_widget then
         cover_widget = buildCoverPlaceholder(cover_w, cover_h, entry.format_badge)
     end
 
@@ -322,14 +326,18 @@ function LibraryListItem:init()
         end
         local cw
         if cover_path then
-            cw = ImageWidget:new{
+            local ok_img, img = pcall(ImageWidget.new, ImageWidget, {
                 file = cover_path,
                 width = cover_w,
                 height = inner_h,
                 scale_factor = 0,
                 alpha = true,
-            }
-        else
+            })
+            if ok_img and img then
+                cw = img
+            end
+        end
+        if not cw then
             cw = buildCoverPlaceholder(cover_w, inner_h, entry.format_badge)
         end
         row_parts[#row_parts + 1] = cw
@@ -467,11 +475,20 @@ function LibraryGridMenu:_recalculateDimen()
     self.item_dimen = Geom:new{ x = 0, y = 0, w = self.item_width, h = self.item_height }
 end
 
+function LibraryGridMenu:getPageNumber(item_number)
+    local is_grid = self.view_mode == "grid"
+    local cols = is_grid and (self.columns or 3) or 1
+    local per_page = math.max(1, (self.perpage or 1) * cols)
+    local idx = math.max(1, tonumber(item_number) or 1)
+    return math.ceil(idx / per_page)
+end
+
 function LibraryGridMenu:updateItems(select_number)
     self.layout = {}
     self.item_group:clear()
 
     local old_dimen = self.dimen and self.dimen:copy()
+    if self.content_group then self.content_group:resetLayout() end
     self:_recalculateDimen()
 
     if self.page_info then self.page_info:resetLayout() end

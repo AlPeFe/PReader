@@ -3,7 +3,6 @@
 -- Bundled, enabled by default in PReader v3.0 for Kobo Clara Colour.
 -- ALL internal plugin require() calls are strictly at TOP LEVEL (PluginLoader safe!).
 
-local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
@@ -39,7 +38,7 @@ function VisualLibrary:init()
     if self.ui and self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
-    self:registerDispatcherActions()
+    self:onDispatcherRegisterActions()
 
     -- Optional launch straight into Biblioteca Visual when running in FileManager on startup
     if not startup_auto_opened
@@ -55,7 +54,11 @@ function VisualLibrary:init()
     logger.info("VisualLibrary: initialized (indexed files:", tostring(self.index:getFileCount()), ")")
 end
 
-function VisualLibrary:registerDispatcherActions()
+function VisualLibrary:onDispatcherRegisterActions()
+    local ok_disp, Dispatcher = pcall(require, "dispatcher")
+    if not ok_disp or not Dispatcher or not Dispatcher.registerAction then
+        return
+    end
     Dispatcher:registerAction("preader_open_library", {
         category = "none",
         event = "OpenVisualLibrary",
@@ -68,6 +71,10 @@ function VisualLibrary:registerDispatcherActions()
         title = _("Scan Visual Library"),
         general = true,
     })
+end
+
+function VisualLibrary:registerDispatcherActions()
+    self:onDispatcherRegisterActions()
 end
 
 function VisualLibrary:addToMainMenu(menu_items)
@@ -156,7 +163,7 @@ function VisualLibrary:onScanVisualLibrary()
 end
 
 function VisualLibrary:onCloseDocument()
-    if self.ui and self.ui.document and self.ui.document.file and self.index then
+    if self.ui and self.ui.document and type(self.ui.document.file) == "string" and self.index then
         if self.index:refreshFileProgress(self.ui.document.file) then
             self.index:flush()
         end

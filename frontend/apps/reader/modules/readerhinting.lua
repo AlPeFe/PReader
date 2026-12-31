@@ -1,7 +1,18 @@
-local CanvasContext = require("document/canvascontext")
 local EventListener = require("ui/widget/eventlistener")
 
-local DHINTCOUNT = G_defaults:readSetting("DHINTCOUNT")
+local DHINTCOUNT = (G_defaults and G_defaults:readSetting("DHINTCOUNT")) or 1
+
+local function getCanvasContext()
+    local loaded = package.loaded["document/canvascontext"]
+    if loaded then
+        return loaded
+    end
+    local ok, mod = pcall(require, "document/canvascontext")
+    if ok and type(mod) == "table" then
+        return mod
+    end
+    return nil
+end
 
 local ReaderHinting = EventListener:extend{
     hinting_states = nil, -- array
@@ -52,6 +63,7 @@ function ReaderHinting:onHintPage()
 
     -- Dual-core hint burst: keep both CPU cores awake once across all uncached prefetch pages
     -- instead of hotplug-bouncing per page, and always restore to 1 core on exit.
+    local CanvasContext = getCanvasContext()
     local burst_managed = false
     if CanvasContext and CanvasContext.device and CanvasContext.enableCPUCores then
         CanvasContext:enableCPUCores(2)

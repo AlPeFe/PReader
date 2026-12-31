@@ -920,10 +920,10 @@ end)
 --------------------------------------------------------------------------------
 run_test("formatSpreadIndicator & ReaderPaging:getSpreadIndicatorText + auto-rotate mode", function()
     -- Pure helper checks
-    assert_eq(KaleidoManga.formatSpreadIndicator(1, true),  "1/2 \u{25C0}", "RTL half 1")
-    assert_eq(KaleidoManga.formatSpreadIndicator(2, true),  "2/2 \u{25B6}", "RTL half 2")
-    assert_eq(KaleidoManga.formatSpreadIndicator(1, false), "1/2 \u{25B6}", "LTR half 1")
-    assert_eq(KaleidoManga.formatSpreadIndicator(2, false), "2/2 \u{25C0}", "LTR half 2")
+    assert_eq(KaleidoManga.formatSpreadIndicator(1, true),  "1/2 ◀", "RTL half 1")
+    assert_eq(KaleidoManga.formatSpreadIndicator(2, true),  "2/2 ▶", "RTL half 2")
+    assert_eq(KaleidoManga.formatSpreadIndicator(1, false), "1/2 ▶", "LTR half 1")
+    assert_eq(KaleidoManga.formatSpreadIndicator(2, false), "2/2 ◀", "LTR half 2")
     assert_eq(KaleidoManga.isWideSpreadPage(2000, 1400), true,  "Wide spread page true")
     assert_eq(KaleidoManga.isWideSpreadPage(1000, 1400), false, "Portrait page false")
 
@@ -1018,16 +1018,16 @@ run_test("formatSpreadIndicator & ReaderPaging:getSpreadIndicatorText + auto-rot
         }
 
         -- Split mode (default): RTL & LTR spread indicator
-        assert_eq(rp:getSpreadIndicatorText(), "1/2 \u{25C0}", "ReaderPaging RTL half 1 indicator")
+        assert_eq(rp:getSpreadIndicatorText(), "1/2 ◀", "ReaderPaging RTL half 1 indicator")
         rp._spread_half = 2
-        assert_eq(rp:getSpreadIndicatorText(), "2/2 \u{25B6}", "ReaderPaging RTL half 2 indicator")
+        assert_eq(rp:getSpreadIndicatorText(), "2/2 ▶", "ReaderPaging RTL half 2 indicator")
 
         view.inverse_reading_order = false
         rp.ui.document.configurable.writing_direction = 0
         rp._spread_half = 1
-        assert_eq(rp:getSpreadIndicatorText(), "1/2 \u{25B6}", "ReaderPaging LTR half 1 indicator")
+        assert_eq(rp:getSpreadIndicatorText(), "1/2 ▶", "ReaderPaging LTR half 1 indicator")
         rp._spread_half = 2
-        assert_eq(rp:getSpreadIndicatorText(), "2/2 \u{25C0}", "ReaderPaging LTR half 2 indicator")
+        assert_eq(rp:getSpreadIndicatorText(), "2/2 ◀", "ReaderPaging LTR half 2 indicator")
 
         -- Single portrait page returns nil indicator
         assert_eq(rp:getSpreadIndicatorText(1), nil, "Single page returns nil indicator")
@@ -1237,6 +1237,15 @@ run_test("ReaderManga: Webtoon <-> Manga Mode toggle/restore & onReaderReady aut
             }
             return rm, view, paging, zooming, doc, event_order
         end
+
+        -- 0. Verify lazy dispatcher require (no top-level circular require on load)
+        local rm_src_f = assert(io.open(preader_root .. "/frontend/apps/reader/modules/readermanga.lua", "r"))
+        local rm_src = rm_src_f:read("*a")
+        rm_src_f:close()
+        assert_true(not rm_src:find('\nlocal%s+Dispatcher%s*=%s*require%(["\']dispatcher["\']%)'),
+            "readermanga.lua must not require('dispatcher') at top-level")
+        assert_true(not rm_src:find("\\u{"),
+            "readermanga.lua must not use Lua 5.3 \\u{} escapes")
 
         -- 1. Dispatcher action wiring
         local normal_dims = { { w = 1000, h = 1448 }, { w = 1000, h = 1448 } }

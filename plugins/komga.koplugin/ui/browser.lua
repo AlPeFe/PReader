@@ -27,8 +27,6 @@ local KomgaParse = require("api/komga_parse")
 local ReaderBridge = require("domain/reader_bridge")
 local Selection = require("domain/selection")
 
-local Screen = Device.screen
-
 local Browser = {}
 
 local function seriesSubtitle(series, downloaded_count)
@@ -627,8 +625,8 @@ function Browser.showSeriesView(plugin, opts)
             item_table = buildEntries(),
             is_borderless = true,
             is_popout = false,
-            width = Screen:getWidth(),
-            height = Screen:getHeight(),
+            width = Device.screen:getWidth(),
+            height = Device.screen:getHeight(),
             columns = plugin.settings:get("grid_columns", 3),
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),
@@ -715,8 +713,8 @@ local function showLibraries(plugin)
             item_table = items,
             is_borderless = true,
             is_popout = false,
-            width = Screen:getWidth(),
-            height = Screen:getHeight(),
+            width = Device.screen:getWidth(),
+            height = Device.screen:getHeight(),
             onMenuSelect = function(_self, item)
                 if item and item.library then
                     local lib = item.library
@@ -842,8 +840,8 @@ local function showCollections(plugin)
             item_table = entries,
             is_borderless = true,
             is_popout = false,
-            width = Screen:getWidth(),
-            height = Screen:getHeight(),
+            width = Device.screen:getWidth(),
+            height = Device.screen:getHeight(),
             columns = plugin.settings:get("grid_columns", 3),
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),
@@ -962,8 +960,8 @@ local function showReadLists(plugin)
             item_table = entries,
             is_borderless = true,
             is_popout = false,
-            width = Screen:getWidth(),
-            height = Screen:getHeight(),
+            width = Device.screen:getWidth(),
+            height = Device.screen:getHeight(),
             columns = plugin.settings:get("grid_columns", 3),
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),

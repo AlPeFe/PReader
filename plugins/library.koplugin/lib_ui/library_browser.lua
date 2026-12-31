@@ -172,6 +172,7 @@ function LibraryBrowser.show(plugin)
             end
 
             entries[#entries + 1] = {
+                text = card.title or "",
                 title = card.title,
                 subtitle = buildCardSubtitle(card),
                 format_badge = card.format_badge,
@@ -189,8 +190,8 @@ function LibraryBrowser.show(plugin)
                     if card.type == "series" then
                         SeriesView.show(plugin, card, function()
                             if menu then
-                                local refreshed = buildMenuEntries()
-                                menu:switchItemTable(buildHeaderTitle(), refreshed, menu.page)
+                                local refreshed, count = buildMenuEntries()
+                                menu:switchItemTable(buildHeaderTitle(), refreshed, -1, nil, buildHeaderSubtitle(count))
                             end
                         end)
                     elseif card.path then
@@ -228,7 +229,8 @@ function LibraryBrowser.show(plugin)
                                     plugin.cover_cache:resolveCover(card, { force = true })
                                 end
                                 if menu then
-                                    menu:switchItemTable(buildHeaderTitle(), buildMenuEntries(), menu.page)
+                                    local refreshed, count = buildMenuEntries()
+                                    menu:switchItemTable(buildHeaderTitle(), refreshed, -1, nil, buildHeaderSubtitle(count))
                                 end
                             end,
                         }},
@@ -262,9 +264,8 @@ function LibraryBrowser.show(plugin)
     local function refreshMenu(reset_page)
         if not menu then return end
         local entries, count = buildMenuEntries()
-        menu.subtitle = buildHeaderSubtitle(count)
         menu.view_mode = view_mode
-        menu:switchItemTable(buildHeaderTitle(), entries, reset_page and 1 or menu.page)
+        menu:switchItemTable(buildHeaderTitle(), entries, reset_page and 1 or -1, nil, buildHeaderSubtitle(count))
     end
 
     local function openSearchDialog()

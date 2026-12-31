@@ -24,17 +24,23 @@ local VerticalSpan = require("ui/widget/verticalspan")
 local L10n = require("common/l10n")
 local _ = L10n.t
 
-local Screen = Device.screen
+local function getScreen()
+    return Device.screen
+end
 
-local LIST_LAYOUT = {
-    padding_v = Screen:scaleBySize(4),
-    padding_h = Screen:scaleBySize(18),
-    cover_text_gap = Screen:scaleBySize(12),
-    delimiter_h = math.max(1, Screen:scaleBySize(1)),
-    badge_margin = Screen:scaleBySize(3),
-}
+local function getListLayout()
+    local Screen = getScreen()
+    return {
+        padding_v = Screen:scaleBySize(4),
+        padding_h = Screen:scaleBySize(18),
+        cover_text_gap = Screen:scaleBySize(12),
+        delimiter_h = math.max(1, Screen:scaleBySize(1)),
+        badge_margin = Screen:scaleBySize(3),
+    }
+end
 
 local function createBadge(text, opts)
+    local Screen = getScreen()
     opts = opts or {}
     local font_size = opts.font_size or 10
     local badge_w = opts.square and Screen:scaleBySize(20)
@@ -66,6 +72,8 @@ local KomgaListItem = InputContainer:extend{
 }
 
 function KomgaListItem:init()
+    local Screen = getScreen()
+    local LIST_LAYOUT = getListLayout()
     self.dimen = Geom:new{ w = self.width, h = self.height }
     self.ges_events = {
         TapSelect = { GestureRange:new{ ges = "tap", range = self.dimen } },
@@ -295,6 +303,7 @@ local KomgaListMenu = Menu:extend{
 }
 
 function KomgaListMenu:_recalculateDimen()
+    local Screen = getScreen()
     local available_width = self.inner_dimen.w
     local available_height = self.inner_dimen.h
 
@@ -333,6 +342,7 @@ function KomgaListMenu:_recalculateDimen()
 end
 
 function KomgaListMenu:updateItems(select_number)
+    local LIST_LAYOUT = getListLayout()
     self.layout = {}
     self.item_group:clear()
 

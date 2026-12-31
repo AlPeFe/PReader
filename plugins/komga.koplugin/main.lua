@@ -3,7 +3,6 @@
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
 local ConfirmBox = require("ui/widget/confirmbox")
-local Dispatcher = require("dispatcher")
 local Event = require("ui/event")
 local InfoMessage = require("ui/widget/infomessage")
 local NetworkMgr = require("ui/network/manager")
@@ -33,6 +32,9 @@ local KomgaPlugin = WidgetContainer:extend{
     is_doc_only = false,
 }
 
+-- Avoid re-scanning the download directory on every FileManager / ReaderUI instantiation.
+local _orphans_cleaned_this_session = false
+
 function KomgaPlugin:init()
     self.settings = Settings.open()
     self.cache = CacheStore.open()
@@ -40,6 +42,16 @@ function KomgaPlugin:init()
         max_mb = self.settings:get("cover_cache_max_mb", 64),
         max_files = self.settings:get("cover_cache_max_files", 500),
     }
+
+    -- Only sweep orphan `.part` files once per session and only when Komga has an explicit download folder
+    -- (prevents walking the entire `/mnt/onboard` storage tree on boot before Komga is configured).
+    local explicit_dl_dir = self.settings:get("download_dir", "")
+    local should_clean_orphans = (not _orphans_cleaned_this_session)
+        and self.settings:isConfigured()
+        and type(explicit_dl_dir) == "string" and explicit_dl_dir ~= ""
+    if should_clean_orphans then
+        _orphans_cleaned_this_session = true
+    end
 
     self.client = nil
     self.sync_engine = SyncEngine.new{
@@ -51,6 +63,7 @@ function KomgaPlugin:init()
         cover_cache = self.cover_cache,
         sync_engine = self.sync_engine,
         settings = self.settings,
+        cleanup_orphans = should_clean_orphans,
         on_prevent_standby = function()
             if UIManager.preventStandby then pcall(UIManager.preventStandby, UIManager) end
         end,
@@ -90,10 +103,10 @@ function KomgaPlugin:init()
     self.last_page = nil
     self.last_total_pages = nil
 
-    if self.ui and self.ui.menu then
+    if self.ui and self.ui.menu and self.ui.menu.registerToMainMenu then
         self.ui.menu:registerToMainMenu(self)
     end
-    self:registerDispatcherActions()
+    self:onDispatcherRegisterActions()
 
     logger.info("KomgaPlugin: initialized (orphans cleaned:", tostring(self.queue.orphans_cleaned or 0), ")")
 end
@@ -121,7 +134,11 @@ function KomgaPlugin:rebuildClient()
     end
 end
 
-function KomgaPlugin:registerDispatcherActions()
+function KomgaPlugin:onDispatcherRegisterActions()
+    local ok, Dispatcher = pcall(require, "dispatcher")
+    if not ok or type(Dispatcher) ~= "table" or type(Dispatcher.registerAction) ~= "function" then
+        return
+    end
     Dispatcher:registerAction("komga_browse", {
         category = "none",
         event = "KomgaBrowse",
@@ -159,6 +176,9 @@ function KomgaPlugin:registerDispatcherActions()
         reader = true,
     })
 end
+
+-- Backwards-compatible alias
+KomgaPlugin.registerDispatcherActions = KomgaPlugin.onDispatcherRegisterActions
 
 function KomgaPlugin:addToMainMenu(menu_items)
     menu_items.komga = {

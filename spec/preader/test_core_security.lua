@@ -487,5 +487,22 @@ test("gettext.lua hooks preader_i18n fallback for es without breaking upstream .
     GetText.loadMO = orig_loadMO
 end)
 
+-- 7. Test REAL frontend/version.lua compatibility with build-kobo-clara-colour.py git-rev format
+test("build-kobo-clara-colour.py git-rev format is 100% compatible with real frontend/version.lua", function()
+    package.loaded["version"] = nil
+    local RealVersion = require("version")
+    RealVersion.rev = "v2026.07.3-PReader-0-gcaec6c1_kobo"
+    RealVersion.short = nil
+    RealVersion.version = nil
+    RealVersion.commit = nil
+    local short_v = RealVersion:getShortVersion()
+    assert(short_v == "2026.07.3", "expected short version 2026.07.3, got: " .. tostring(short_v))
+    local norm_v, commit = RealVersion:getNormalizedCurrentVersion()
+    assert(norm_v and norm_v >= 2021070000, "normalized version must exceed QuickStart force threshold: " .. tostring(norm_v))
+    assert(commit == "caec6c1", "expected commit caec6c1, got: " .. tostring(commit))
+    local plat = RealVersion:getCurrentPlatform()
+    assert(plat == "kobo", "expected platform kobo, got: " .. tostring(plat))
+end)
+
 print(string.format("\nCore Security Tests: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)
