@@ -1626,6 +1626,149 @@ test("Native Spanish Localization (common/l10n.lua): ES translations & English p
 end)
 
 --------------------------------------------------------------------------------
+-- 7. Manual HTTP/HTTPS Redirect Handling & Security Tests (LuaSec fix!)
+--------------------------------------------------------------------------------
+print("\n[7] Manual HTTP/HTTPS Redirect Handling & Security Tests")
+
+test("Live Redirects: 301/302 GET JSON, 307/308 POST Basic Auth, 302 CBZ file download & CF Access login detection", function()
+    -- 1. 301 & 302 same-host GET redirects preserve X-API-Key and return valid JSON
+    for _, code in ipairs({ "301", "302" }) do
+        local rc = KomgaClient.new{
+            base_url = BASE_URL .. "/redir/" .. code,
+            api_key = API_KEY,
+            sleep_fn = function() end,
+        }
+        local ok_p, user_p = rc:ping()
+        assertTrue(ok_p, "Ping through HTTP " .. code .. " redirect failed: " .. tostring(user_p))
+        assertEq(user_p.email, "reader@komga.local")
+
+        local libs, lerr = rc:getLibraries()
+        assertTrue(libs ~= nil and #libs == 2, "getLibraries through HTTP " .. code .. " failed: " .. tostring(lerr))
+    end
+
+    -- 2. 307 & 308 POST redirects preserve POST method, Basic Auth header, and JSON body!
+    for _, code in ipairs({ "307", "308" }) do
+        local rc = KomgaClient.new{
+            base_url = BASE_URL .. "/redir/" .. code,
+            sleep_fn = function() end,
+        }
+        local gen_key, gerr = rc:generateApiKey("admin", "demo-local-only", "PReader Redirect " .. code)
+        assertTrue(gen_key ~= nil and gen_key == API_KEY, "POST generateApiKey through " .. code .. " failed: " .. tostring(gerr))
+    end
+
+    -- 3. 302 redirected CBZ file download discards 302 HTML body & lands a clean valid ZIP!
+    local rc_dl = KomgaClient.new{
+        base_url = BASE_URL .. "/redir/302",
+        api_key = API_KEY,
+        sleep_fn = function() end,
+    }
+    local redir_part = TEST_TMP .. "/redir_ch1.cbz.part"
+    local dl_res, dl_err = rc_dl:downloadFile("b-ber-1", redir_part)
+    assertTrue(dl_res ~= nil and dl_res.ok == true, "Redirected downloadFile failed: " .. tostring(dl_err))
+    local valid_zip, val_err = DownloadQueue.validatePartFile(redir_part, ".cbz", dl_res.content_length)
+    assertTrue(valid_zip, "Redirected CBZ must be a clean ZIP (no 302 HTML corruption): " .. tostring(val_err))
+    os.remove(redir_part)
+
+    -- 4. Cloudflare Access login redirect returns clear actionable error (HTTP 403, not JSON parse error)
+    local rc_cf = KomgaClient.new{
+        base_url = BASE_URL .. "/redir/cf-login",
+        api_key = API_KEY,
+        sleep_fn = function() end,
+    }
+    local ok_cf, err_cf = rc_cf:ping()
+    assertFalse(ok_cf, "CF Access login redirect must fail ping")
+    assertTrue(tostring(err_cf):find("Cloudflare Access login", 1, true) ~= nil,
+        "Expected actionable CF Access message, got: " .. tostring(err_cf))
+end)
+
+test("Redirect Security: blocks HTTPS->HTTP downgrade, allows HTTP->HTTPS TLS upgrade, strips cross-origin auth, caps loops", function()
+    -- 1. HTTPS -> HTTP downgrade MUST be blocked before making second hop!
+    local dg_hops = 0
+    local c_dg = KomgaClient.new{
+        base_url = "https://komga.example",
+        api_key = "secret-api-key",
+        sleep_fn = function() end,
+        transport = function(req, _tls)
+            dg_hops = dg_hops + 1
+            assertEq(req.redirect, false, "redirect MUST always be false on underlying transport")
+            return { code = 302, headers = { Location = "http://komga.example/api/v2/users/me" }, body = "" }
+        end,
+    }
+    local ok_dg, err_dg = c_dg:ping()
+    assertFalse(ok_dg)
+    assertEq(dg_hops, 1, "Must NEVER perform the downgraded HTTP request")
+    assertTrue(tostring(err_dg):find("HTTPS-to-HTTP", 1, true) ~= nil, "Unexpected downgrade error: " .. tostring(err_dg))
+
+    -- 2. Same-host HTTP -> HTTPS upgrade preserves POST, Basic Auth, CF-Access headers & body AND switches to strict TLS!
+    local up_calls = {}
+    local c_up = KomgaClient.new{
+        base_url = "http://komga.example",
+        cf_access_client_id = "cf-id-up",
+        cf_access_client_secret = "cf-secret-up",
+        sleep_fn = function() end,
+        transport = function(req, tls)
+            up_calls[#up_calls + 1] = { req = req, tls = tls }
+            if #up_calls == 1 then
+                return { code = 301, headers = { Location = "https://komga.example/api/v2/users/me/api-keys" }, body = "" }
+            end
+            return { code = 201, headers = {}, body = '{"key":"upgraded-key-123"}' }
+        end,
+    }
+    local up_key, up_err = c_up:generateApiKey("alice", "pw1234", "UpgradeTest")
+    assertEq(up_key, "upgraded-key-123", "HTTP->HTTPS POST upgrade failed: " .. tostring(up_err))
+    assertEq(#up_calls, 2)
+    assertEq(up_calls[1].tls, nil, "First hop is plain HTTP")
+    assertTrue(up_calls[2].tls ~= nil and up_calls[2].tls.verify == "peer", "Second hop must use strict TLS")
+    assertEq(up_calls[2].req.method, "POST", "Same-host HTTP->HTTPS 301 must preserve POST")
+    assertTrue(up_calls[2].req.body ~= nil and up_calls[2].req.body:find("UpgradeTest", 1, true) ~= nil)
+    assertTrue(up_calls[2].req.headers["Authorization"] ~= nil, "Same-host upgrade preserves Authorization")
+    assertEq(up_calls[2].req.headers["CF-Access-Client-Secret"], "cf-secret-up")
+
+    -- 3. Cross-origin redirect MUST strip ALL sensitive auth headers!
+    local xo_calls = {}
+    local c_xo = KomgaClient.new{
+        base_url = "https://komga.example",
+        api_key = "secret-key-xo",
+        cf_access_client_id = "cf-id-xo",
+        cf_access_client_secret = "cf-sec-xo",
+        sleep_fn = function() end,
+        transport = function(req, _tls)
+            xo_calls[#xo_calls + 1] = req
+            if #xo_calls == 1 then
+                return { code = 302, headers = { Location = "https://cdn.other-domain.net/api/v2/users/me" }, body = "" }
+            end
+            return { code = 200, headers = {}, body = '{"email":"cdn@example"}' }
+        end,
+    }
+    local ok_xo = c_xo:ping()
+    assertTrue(ok_xo)
+    assertEq(#xo_calls, 2)
+    assertEq(xo_calls[1].headers["X-API-Key"], "secret-key-xo")
+    assertEq(xo_calls[1].headers["CF-Access-Client-Secret"], "cf-sec-xo")
+    assertEq(xo_calls[2].headers["X-API-Key"], nil, "X-API-Key MUST be stripped on cross-origin redirect")
+    assertEq(xo_calls[2].headers["Authorization"], nil, "Authorization MUST be stripped on cross-origin redirect")
+    assertEq(xo_calls[2].headers["CF-Access-Client-Id"], nil, "CF-Access-Client-Id MUST be stripped cross-origin")
+    assertEq(xo_calls[2].headers["CF-Access-Client-Secret"], nil, "CF-Access-Client-Secret MUST be stripped cross-origin")
+    assertEq(xo_calls[2].headers["Accept"], "application/json", "Non-sensitive Accept header preserved")
+
+    -- 4. Infinite redirect loop is capped cleanly at MAX_REDIRECTS (5)
+    local loop_hops = 0
+    local c_loop = KomgaClient.new{
+        base_url = "https://komga.example",
+        api_key = "k",
+        sleep_fn = function() end,
+        transport = function(_req, _tls)
+            loop_hops = loop_hops + 1
+            return { code = 302, headers = { Location = "/api/v2/users/me?hop=" .. tostring(loop_hops) }, body = "" }
+        end,
+    }
+    local ok_loop, err_loop = c_loop:ping()
+    assertFalse(ok_loop)
+    assertTrue(tostring(err_loop):find("Too many redirects", 1, true) ~= nil, "Expected Too many redirects, got: " .. tostring(err_loop))
+    assertEq(loop_hops, 6, "Should stop after initial request + 5 redirects")
+end)
+
+--------------------------------------------------------------------------------
 -- Summary & Exit
 --------------------------------------------------------------------------------
 cleanup()

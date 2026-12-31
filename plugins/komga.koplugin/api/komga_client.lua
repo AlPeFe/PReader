@@ -14,6 +14,25 @@ KomgaClient.__index = KomgaClient
 local MAX_PAGES = 50
 local PAGE_SIZE = 500
 local RECENCY_SIZE = 200
+local MAX_REDIRECTS = 5
+
+local REDIRECT_CODES = {
+    [301] = true,
+    [302] = true,
+    [303] = true,
+    [307] = true,
+    [308] = true,
+}
+
+local CROSS_ORIGIN_STRIP_HEADERS = {
+    ["x-api-key"] = true,
+    ["authorization"] = true,
+    ["authentication"] = true,
+    ["cookie"] = true,
+    ["proxy-authorization"] = true,
+    ["cf-access-client-id"] = true,
+    ["cf-access-client-secret"] = true,
+}
 
 local DEFAULT_CA_CANDIDATES = {
     "data/ca-bundle.crt",
@@ -92,6 +111,97 @@ local function findHeaderCI(headers, target_lower)
         end
     end
     return nil
+end
+
+local function parseUrlParts(u)
+    if type(u) ~= "string" then return nil end
+    local scheme, rest = u:match("^([A-Za-z][A-Za-z0-9+%.%-]*)://(.+)$")
+    if not scheme then return nil end
+    scheme = scheme:lower()
+    local authority, path_query = rest:match("^([^/%?#]*)(.*)$")
+    authority = authority or ""
+    path_query = path_query or ""
+    -- Strip optional userinfo@
+    local hostport = authority:match("@(.+)$") or authority
+    local host
+    if hostport:sub(1, 1) == "[" then
+        host = hostport:match("^(%[[^%]]+%])") or hostport
+    else
+        host = hostport:match("^([^:]+)") or hostport
+    end
+    return {
+        scheme = scheme,
+        authority = authority,
+        host = host:lower(),
+        path_query = path_query,
+    }
+end
+
+local function resolveRedirectUrl(current_url, location)
+    if type(location) ~= "string" then return nil end
+    local loc = location:gsub("^%s+", ""):gsub("%s+$", "")
+    if loc == "" then return nil end
+
+    local ok_su, socket_url = pcall(require, "socket.url")
+    if ok_su and type(socket_url) == "table" and type(socket_url.absolute) == "function" then
+        local ok_abs, resolved = pcall(socket_url.absolute, current_url, loc)
+        if ok_abs and type(resolved) == "string" and resolved ~= "" then
+            return resolved
+        end
+    end
+
+    -- Pure-Lua RFC 3986 relative resolution fallback
+    if loc:match("^[A-Za-z][A-Za-z0-9+%.%-]*://") then
+        return loc
+    end
+    local cur = parseUrlParts(current_url)
+    if not cur then return nil end
+    if loc:sub(1, 2) == "//" then
+        return cur.scheme .. ":" .. loc
+    elseif loc:sub(1, 1) == "/" then
+        return cur.scheme .. "://" .. cur.authority .. loc
+    elseif loc:sub(1, 1) == "?" then
+        local base_path = (cur.path_query:match("^([^%?#]*)") or "")
+        return cur.scheme .. "://" .. cur.authority .. base_path .. loc
+    else
+        local base_path = (cur.path_query:match("^([^%?#]*)") or "")
+        local dir = base_path:match("^(.*)/[^/]*$") or ""
+        return cur.scheme .. "://" .. cur.authority .. dir .. "/" .. loc
+    end
+end
+
+local function isCloudflareAccessLogin(url_str)
+    local parts = parseUrlParts(url_str)
+    if not parts then return false end
+    if parts.host == "cloudflareaccess.com" or parts.host:sub(-21) == ".cloudflareaccess.com" then
+        return true
+    end
+    local pq_lower = (parts.path_query or ""):lower()
+    if pq_lower:find("/cdn%-cgi/access/login", 1) then
+        return true
+    end
+    return false
+end
+
+local function copyHeaders(headers, strip_sensitive)
+    local out = {}
+    if type(headers) ~= "table" then return out end
+    for k, v in pairs(headers) do
+        local kl = type(k) == "string" and k:lower() or ""
+        if not (strip_sensitive and CROSS_ORIGIN_STRIP_HEADERS[kl]) then
+            out[k] = v
+        end
+    end
+    return out
+end
+
+local function removeHeaderCI(headers, target_lower)
+    if type(headers) ~= "table" then return end
+    for k in pairs(headers) do
+        if type(k) == "string" and k:lower() == target_lower then
+            headers[k] = nil
+        end
+    end
 end
 
 function KomgaClient.new(opts)
@@ -197,81 +307,185 @@ function KomgaClient:_buildHeaders(opts)
 end
 
 -- Low-level HTTP/HTTPS request executor using LuaSocket/LuaSec + socketutil stall timeouts.
+-- Handles HTTP 301/302/303/307/308 redirects manually (redirect = false on LuaSocket/LuaSec,
+-- avoiding LuaSec's "Redirect not supported" error!) with:
+--   - HTTP -> HTTPS upgrades (switching cleanly to ssl.https + strict TLS)
+--   - HTTPS -> HTTP downgrade blocking
+--   - Cross-origin auth header stripping (X-API-Key, Authorization, Cookie, CF-Access-*)
+--   - Actionable Cloudflare Access login redirect detection
+--   - Streaming sink reset on 3xx so redirect HTML never corrupts `.part` files
 function KomgaClient:_performRequest(req_opts)
     local logger = safeLogger()
-    local url = req_opts.url
-    local method = req_opts.method or "GET"
-    local headers = req_opts.headers or {}
+    local cur_url = req_opts.url
+    local cur_method = req_opts.method or "GET"
+    local cur_body = req_opts.body
+    local cur_headers = copyHeaders(req_opts.headers or {}, false)
     local secrets = self:_secrets(req_opts.extra_secret)
+    local follow_redirects = req_opts.redirect ~= false
+    local max_redirects = tonumber(req_opts.max_redirects) or MAX_REDIRECTS
 
-    if type(self.transport) == "function" then
-        return self.transport(req_opts, self:buildTlsParams())
-    end
-
-    local ltn12 = require("ltn12")
-    local ok_su, socketutil = pcall(require, "socketutil")
-    local is_https = url:sub(1, 8):lower() == "https://"
-    local client_mod = is_https and require("ssl.https") or require("socket.http")
-
-    local response_chunks = {}
-    local params = {
-        url = url,
-        method = method,
-        headers = headers,
-        sink = req_opts.sink or ltn12.sink.table(response_chunks),
-        redirect = req_opts.redirect ~= false,
-    }
-
-    if is_https then
-        local tls = self:buildTlsParams()
-        for k, v in pairs(tls) do
-            params[k] = v
-        end
-    end
-
-    if req_opts.body ~= nil then
-        params.source = ltn12.source.string(req_opts.body)
-        params.headers["Content-Length"] = tostring(#req_opts.body)
-    elseif method == "POST" or method == "PUT" or method == "PATCH" then
-        params.headers["Content-Length"] = "0"
+    local ltn12 = nil
+    local ok_su, socketutil = false, nil
+    if type(self.transport) ~= "function" then
+        ltn12 = require("ltn12")
+        ok_su, socketutil = pcall(require, "socketutil")
     end
 
     local block_t = req_opts.block_timeout or self.json_block_timeout
     local total_t = req_opts.total_timeout or self.json_total_timeout
-    if ok_su and socketutil and socketutil.set_timeout then
-        socketutil:set_timeout(block_t, total_t)
+
+    for hop = 0, max_redirects do
+        local is_https = type(cur_url) == "string" and cur_url:sub(1, 8):lower() == "https://"
+        local hop_headers = copyHeaders(cur_headers, false)
+        if cur_body ~= nil then
+            hop_headers["Content-Length"] = tostring(#cur_body)
+        elseif cur_method == "POST" or cur_method == "PUT" or cur_method == "PATCH" then
+            hop_headers["Content-Length"] = "0"
+        end
+
+        local hop_res, hop_err, hop_code
+        if type(self.transport) == "function" then
+            hop_res, hop_err, hop_code = self.transport({
+                url = cur_url,
+                method = cur_method,
+                headers = hop_headers,
+                body = cur_body,
+                sink = req_opts.sink,
+                redirect = false,
+                block_timeout = block_t,
+                total_timeout = total_t,
+            }, is_https and self:buildTlsParams() or nil)
+            if not hop_res then
+                return nil, hop_err, hop_code
+            end
+        else
+            local client_mod = is_https and require("ssl.https") or require("socket.http")
+            local response_chunks = {}
+            local params = {
+                url = cur_url,
+                method = cur_method,
+                headers = hop_headers,
+                sink = req_opts.sink or ltn12.sink.table(response_chunks),
+                redirect = false,
+            }
+
+            if is_https then
+                local tls = self:buildTlsParams()
+                for k, v in pairs(tls) do
+                    params[k] = v
+                end
+            end
+
+            if cur_body ~= nil then
+                params.source = ltn12.source.string(cur_body)
+            end
+
+            if ok_su and socketutil and socketutil.set_timeout then
+                socketutil:set_timeout(block_t, total_t)
+            end
+
+            local ok_call, res, code, resp_headers, status = pcall(client_mod.request, params)
+
+            if ok_su and socketutil and socketutil.reset_timeout then
+                pcall(socketutil.reset_timeout, socketutil)
+            end
+
+            if not ok_call then
+                local msg = Redact.truncateError(res, 200, secrets)
+                logger.warn("KomgaClient: transport exception on", Redact.redactUrl(cur_url), msg)
+                return nil, msg, nil
+            end
+
+            if not res then
+                local err_code = code or "network error"
+                local desc = (ok_su and socketutil and socketutil.describe_error and socketutil.describe_error(err_code, block_t, total_t))
+                    or tostring(err_code)
+                local safe_err = Redact.truncateError(desc, 200, secrets)
+                logger.warn("KomgaClient: request failed", cur_method, Redact.redactUrl(cur_url), safe_err)
+                return nil, safe_err, err_code
+            end
+
+            local num_code = tonumber(code)
+            logger.dbg("KomgaClient:", cur_method, Redact.redactUrl(cur_url), "->", tostring(num_code or code))
+            hop_res = {
+                code = num_code or code,
+                body = (req_opts.sink == nil) and table.concat(response_chunks) or nil,
+                headers = resp_headers or {},
+                status = status,
+            }
+        end
+
+        local num_code = tonumber(hop_res.code)
+        if not (follow_redirects and num_code and REDIRECT_CODES[num_code]) then
+            return hop_res
+        end
+
+        local location = findHeaderCI(hop_res.headers, "location")
+        if type(location) ~= "string" or location:gsub("%s+", "") == "" then
+            return hop_res
+        end
+
+        if hop >= max_redirects then
+            return nil, "Too many redirects", num_code
+        end
+
+        local next_url = resolveRedirectUrl(cur_url, location)
+        local cur_parts = parseUrlParts(cur_url)
+        local next_parts = parseUrlParts(next_url)
+        if not next_url or not next_parts or (next_parts.scheme ~= "http" and next_parts.scheme ~= "https") then
+            return nil, "Refused redirect to unsupported scheme", num_code
+        end
+
+        -- Actionable Cloudflare Access / Zero Trust login redirect detection
+        if isCloudflareAccessLogin(next_url) then
+            logger.warn("KomgaClient: Cloudflare Access login redirect detected on", Redact.redactUrl(cur_url))
+            return nil, "Server redirected to Cloudflare Access login — configure CF-Access Client ID & Secret in Komga Settings", 403
+        end
+
+        -- Strictly block insecure HTTPS -> HTTP downgrades
+        if cur_parts and cur_parts.scheme == "https" and next_parts.scheme == "http" then
+            logger.warn("KomgaClient: blocked insecure HTTPS-to-HTTP redirect from", Redact.redactUrl(cur_url))
+            return nil, "Refused insecure HTTPS-to-HTTP redirect", num_code
+        end
+
+        local same_host = (cur_parts ~= nil) and (cur_parts.host == next_parts.host)
+        local is_http_to_https_upgrade = same_host and cur_parts.scheme == "http" and next_parts.scheme == "https"
+
+        if not same_host then
+            cur_headers = copyHeaders(cur_headers, true)
+        end
+
+        -- Method & body handling per RFC 9110 + safe reverse-proxy HTTP->HTTPS upgrade preservation
+        if num_code == 303 then
+            if cur_method ~= "GET" and cur_method ~= "HEAD" then
+                cur_method = "GET"
+                cur_body = nil
+                removeHeaderCI(cur_headers, "content-length")
+                removeHeaderCI(cur_headers, "content-type")
+            end
+        elseif num_code == 301 or num_code == 302 then
+            if cur_method == "POST" and not is_http_to_https_upgrade then
+                cur_method = "GET"
+                cur_body = nil
+                removeHeaderCI(cur_headers, "content-length")
+                removeHeaderCI(cur_headers, "content-type")
+            end
+        end
+        -- 307 / 308 always preserve cur_method and cur_body
+
+        -- Reset streaming file sink so any 3xx redirect HTML body is discarded cleanly!
+        if type(req_opts.on_redirect_reset) == "function" then
+            local ok_reset, reset_err = req_opts.on_redirect_reset()
+            if not ok_reset then
+                return nil, reset_err or "failed to reset download stream after redirect", -1
+            end
+        end
+
+        logger.dbg("KomgaClient: following HTTP", tostring(num_code), "redirect to", Redact.redactUrl(next_url))
+        cur_url = next_url
     end
 
-    local ok_call, res, code, resp_headers, status = pcall(client_mod.request, params)
-
-    if ok_su and socketutil and socketutil.reset_timeout then
-        pcall(socketutil.reset_timeout, socketutil)
-    end
-
-    if not ok_call then
-        local msg = Redact.truncateError(res, 200, secrets)
-        logger.warn("KomgaClient: transport exception on", Redact.redactUrl(url), msg)
-        return nil, msg, nil
-    end
-
-    if not res then
-        local err_code = code or "network error"
-        local desc = (ok_su and socketutil and socketutil.describe_error and socketutil.describe_error(err_code, block_t, total_t))
-            or tostring(err_code)
-        local safe_err = Redact.truncateError(desc, 200, secrets)
-        logger.warn("KomgaClient: request failed", method, Redact.redactUrl(url), safe_err)
-        return nil, safe_err, err_code
-    end
-
-    local num_code = tonumber(code)
-    logger.dbg("KomgaClient:", method, Redact.redactUrl(url), "->", tostring(num_code or code))
-
-    return {
-        code = num_code or code,
-        body = (req_opts.sink == nil) and table.concat(response_chunks) or nil,
-        headers = resp_headers or {},
-        status = status,
-    }
+    return nil, "Too many redirects", nil
 end
 
 -- Execute a JSON API request with retry on transient network/5xx errors.
@@ -709,11 +923,25 @@ function KomgaClient:downloadFile(bookId, dest_part_path, opts)
             return 1
         end
 
+        local function reset_part_file()
+            pcall(function() fh:flush() end)
+            pcall(function() fh:close() end)
+            local new_fh, re_err = io.open(dest_part_path, "wb")
+            if not new_fh then
+                write_err = "cannot reopen destination file after redirect: " .. tostring(re_err)
+                return false, write_err
+            end
+            fh = new_fh
+            downloaded_bytes = 0
+            return true
+        end
+
         local r, req_err, req_code = self:_performRequest({
             url = url,
             method = "GET",
             headers = headers,
             sink = streaming_sink,
+            on_redirect_reset = reset_part_file,
             block_timeout = self.block_timeout,
             total_timeout = self.total_timeout,
         })

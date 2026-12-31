@@ -357,10 +357,37 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _send_redirect(self, code: int, location: str):
+        body = f"<html><body>Redirecting ({code}) to {location}</body></html>".encode("utf-8")
+        self.send_response(code)
+        self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _maybe_handle_redirect(self, path: str, query: str) -> bool:
+        if path.startswith("/redir/cf-login"):
+            self._send_redirect(302, "https://myteam.cloudflareaccess.com/cdn-cgi/access/login/komga.example")
+            return True
+        for code_str in ("301", "302", "303", "307", "308"):
+            prefix = f"/redir/{code_str}"
+            if path.startswith(prefix + "/"):
+                target = path[len(prefix):]
+                if query:
+                    target = target + "?" + query
+                self._send_redirect(int(code_str), target)
+                return True
+        return False
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+
+        if self._maybe_handle_redirect(path, parsed.query):
+            return
 
         if path == "/__mock/stats":
             self._send_json(200, {
@@ -529,6 +556,9 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+
+        if self._maybe_handle_redirect(path, parsed.query):
+            return
 
         if path == "/__mock/reset":
             STATE.reset()

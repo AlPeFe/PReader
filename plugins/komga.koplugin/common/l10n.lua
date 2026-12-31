@@ -294,6 +294,8 @@ L10n.ES = {
     ["Metadata cache cleared."] = "Caché de metadatos vaciada.",
     ["Configure Komga server first."] = "Configura primero el servidor Komga.",
     ["Komga server not configured."] = "Servidor Komga no configurado.",
+    ["Refused insecure HTTPS-to-HTTP redirect"] = "Redirección insegura HTTPS a HTTP bloqueada",
+    ["Server redirected to Cloudflare Access login — configure CF-Access Client ID & Secret in Komga Settings"] = "El servidor redirigió al acceso de Cloudflare Access — configura CF-Access Client ID y Secret en Ajustes de Komga",
     ["Error: %1"] = "Error: %1",
 }
 
