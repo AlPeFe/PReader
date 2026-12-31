@@ -16,7 +16,7 @@ cd "${KOREADER_DIR:-/dev/null}" || exit
 # an update (requiring a complete restart from the parent launcher).
 if [ "${SCRIPT_DIR}" != "/tmp" ] && [ "${SCRIPT_DIR}" != "/var/volatile/tmp" ]; then
     cp -pf "${0}" "/tmp/koreader.sh"
-    chmod 777 "/tmp/koreader.sh"
+    chmod 755 "/tmp/koreader.sh"
     exec "/tmp/koreader.sh" "$@"
 fi
 
@@ -97,7 +97,7 @@ ko_update_check() {
     if [ -f "${NEWUPDATE}" ]; then
         # Clear screen to delete UI leftovers
         ./fbink --cls
-        ./fbink -q -y -7 -pmh "Updating KOReader"
+        ./fbink -q -y -7 -pmh "Updating PReader"
         # Keep a copy of the old manifest for cleaning leftovers later.
         cp "${KOREADER_DIR}/ota/package.index" /tmp/
         # Setup the FBInk daemon
@@ -124,7 +124,7 @@ ko_update_check() {
             # Cleanup leftovers from previous install.
             (cd "${UNPACK_DIR}" && grep -xvFf "${KOREADER_DIR}/ota/package.index" /tmp/package.index | xargs -r rm -vf)
             ./fbink -q -y -6 -pm "Update successful :)"
-            ./fbink -q -y -5 -pm "KOReader will start momentarily . . ."
+            ./fbink -q -y -5 -pm "PReader will start momentarily . . ."
 
             # Warn if the startup script has been updated...
             if [ "$(md5sum "/tmp/koreader.sh" | cut -f1 -d' ')" != "$(md5sum "${KOREADER_DIR}/koreader.sh" | cut -f1 -d' ')" ]; then
@@ -133,7 +133,7 @@ ko_update_check() {
         else
             # Uh oh...
             ./fbink -q -y -6 -pmh "Update failed :("
-            ./fbink -q -y -5 -pm "KOReader may fail to function properly!"
+            ./fbink -q -y -5 -pm "PReader may fail to function properly!"
         fi
         rm -f /tmp/package.index "${NEWUPDATE}" # always purge newupdate to prevent update loops
         # Fifo cleanup: close our handle, and unlink the path too (in case fbink crashed).
@@ -490,7 +490,7 @@ while [ ${RETURN_VALUE} -ne 0 ]; do
             echo "Running FW $(cut -f3 -d',' /mnt/onboard/.kobo/version) on Linux $(uname -r) ($(uname -v))"
         } >>crash.log 2>&1
         if [ ${CRASH_COUNT} -lt 5 ] && [ "${ALWAYS_ABORT}" = "false" ]; then
-            echo "Attempting to restart KOReader . . ." >>crash.log 2>&1
+            echo "Attempting to restart PReader . . ." >>crash.log 2>&1
             echo "!!!!" >>crash.log 2>&1
         fi
 

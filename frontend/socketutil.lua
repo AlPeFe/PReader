@@ -19,10 +19,89 @@ local socketutil = {
 
 --- Builds a sensible UserAgent that fits Wikipedia's UA policy <https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy>
 local socket_ua = http.USERAGENT
-socketutil.USER_AGENT = T("KOReader/%1 (%2; %3; %4; https://github.com/koreader/koreader) %5",
+socketutil.USER_AGENT = T("PReader/%1 (%2; %3; %4; https://github.com/AlPeFe/PReader) %5",
     Version:getShortVersion(), Device.model, jit.os, jit.arch, socket_ua:gsub(" ", "/"))
 -- Monkey-patch it in LuaSocket, as it already takes care of inserting the appropriate header to its requests.
 http.USERAGENT = socketutil.USER_AGENT
+
+--- Locate the best available CA certificate bundle for TLS peer verification.
+local cached_cafile
+function socketutil.getCACertBundle()
+    if cached_cafile ~= nil then
+        return cached_cafile or nil
+    end
+    local candidates = {
+        "data/ca-bundle.crt",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+    }
+    for _, path in ipairs(candidates) do
+        local f = io.open(path, "r")
+        if f then
+            f:close()
+            cached_cafile = path
+            return path
+        end
+    end
+    cached_cafile = false
+    return nil
+end
+
+--- Apply secure TLS defaults to a LuaSec request table unless explicitly overridden.
+function socketutil.applyTLSDefaults(reqt, allow_insecure)
+    if type(reqt) ~= "table" then
+        return reqt
+    end
+    if not reqt.protocol then
+        reqt.protocol = "any"
+    end
+    if not reqt.options then
+        reqt.options = { "all", "no_sslv2", "no_sslv3", "no_tlsv1" }
+    end
+    if allow_insecure then
+        reqt.verify = "none"
+    elseif not reqt.verify then
+        local cafile = reqt.cafile or socketutil.getCACertBundle()
+        if cafile then
+            reqt.cafile = cafile
+            reqt.verify = "peer"
+        end
+    end
+    return reqt
+end
+
+-- Enforce peer certificate verification by default on ssl.https.request
+-- whenever a CA bundle is available and caller did not explicitly override verify.
+if type(https) == "table" and type(https.request) == "function" and not https._preader_tls_wrapped then
+    local orig_https_request = https.request
+    https.request = function(url_or_reqt, body)
+        if type(url_or_reqt) == "table" then
+            socketutil.applyTLSDefaults(url_or_reqt, false)
+            return orig_https_request(url_or_reqt)
+        elseif type(url_or_reqt) == "string" then
+            local reqt = { url = url_or_reqt }
+            if body then
+                reqt.method = "POST"
+                reqt.source = ltn12.source.string(body)
+                reqt.headers = {
+                    ["content-length"] = tostring(#body),
+                    ["content-type"] = "application/x-www-form-urlencoded",
+                }
+            end
+            local chunks = {}
+            reqt.sink = ltn12.sink.table(chunks)
+            socketutil.applyTLSDefaults(reqt, false)
+            local ok, code, headers, status = orig_https_request(reqt)
+            if ok then
+                return table.concat(chunks), code, headers, status
+            end
+            return ok, code, headers, status
+        end
+        return orig_https_request(url_or_reqt, body)
+    end
+    https._preader_tls_wrapped = true
+end
 
 --- Common timeout values
 -- Large content
@@ -180,16 +259,36 @@ function socketutil.file_sink(handle, io_err)
     end
 end
 
+function socketutil.redact_url(url)
+    if type(url) ~= "string" then
+        return url
+    end
+    -- Strip userinfo (user:pass@) from URLs
+    local safe = url:gsub("^(https?://)[^/@]+@", "%1REDACTED@")
+    -- Redact sensitive query parameters
+    safe = safe:gsub("([?&][Aa][Pp][Ii]_?[Kk][Ee][Yy]=)[^&]*", "%1REDACTED")
+    safe = safe:gsub("([?&][Tt][Oo][Kk][Ee][Nn]=)[^&]*", "%1REDACTED")
+    safe = safe:gsub("([?&][Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]=)[^&]*", "%1REDACTED")
+    return safe
+end
+
 function socketutil.redact_headers(headers)
+    if type(headers) ~= "table" then
+        return headers
+    end
     local sensitive_headers = {
         ["authorization"] = true,
+        ["authentication"] = true,
         ["cookie"] = true,
         ["proxy-authorization"] = true,
         ["set-cookie"] = true,
+        ["x-api-key"] = true,
+        ["x-auth-key"] = true,
     }
     local safe_headers = {}
     for key, value in pairs(headers) do
-        if sensitive_headers[key] then
+        local k_lower = type(key) == "string" and key:lower() or key
+        if sensitive_headers[k_lower] then
             safe_headers[key] = "REDACTED"
         else
             safe_headers[key] = value
@@ -199,9 +298,13 @@ function socketutil.redact_headers(headers)
 end
 
 function socketutil.redact_request(request)
+    if type(request) ~= "table" then
+        return request
+    end
     local sensitive_props = {
         ["password"] = true,
         ["user"] = true,
+        ["api_key"] = true,
     }
     local safe_request = {}
     for key, value in pairs(request) do
@@ -209,6 +312,8 @@ function socketutil.redact_request(request)
             safe_request[key] = "REDACTED"
         elseif key == "headers" then
             safe_request[key] = socketutil.redact_headers(value)
+        elseif key == "url" then
+            safe_request[key] = socketutil.redact_url(value)
         else
             safe_request[key] = value
         end

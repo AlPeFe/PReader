@@ -96,7 +96,7 @@ function HttpInspector:start()
     -- local ServerClass = require("ui/message/streammessagequeueserver")
     local ServerClass = require("ui/message/simpletcpserver")
     self.http_socket = ServerClass:new{
-        host = "*",
+        host = "127.0.0.1",
         port = settings.port,
         receiveCallback = function(data, id) return self:onRequest(data, id) end,
     }

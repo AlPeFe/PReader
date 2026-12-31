@@ -182,7 +182,7 @@ function ReaderBack:onBack()
         return true
     elseif back_to_exit == "prompt" then
         UIManager:show(ConfirmBox:new{
-            text = _("Exit KOReader?"),
+            text = _("Exit PReader?"),
             ok_text = _("Exit"),
             ok_callback = function()
                 self.ui:handleEvent(Event:new("Close"))

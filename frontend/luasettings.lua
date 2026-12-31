@@ -17,6 +17,35 @@ function LuaSettings:extend(o)
 end
 -- NOTE: Instances are created via open, so we do *NOT* implement a new method, to avoid confusion.
 
+--- Safely load a serialized Lua table file without executing arbitrary code.
+-- Rejects binary bytecode chunks and executes inside an empty sandboxed environment.
+local function safeLoadSettingsFile(path)
+    local fh = io.open(path, "rb")
+    if not fh then
+        return false, "cannot open file"
+    end
+    local magic = fh:read(1)
+    fh:close()
+    -- Reject Lua bytecode chunks (ESC = 0x1B)
+    if magic == "\27" then
+        return false, "binary Lua chunks are not allowed in settings files"
+    end
+    local sandbox = {}
+    local chunk, err = loadfile(path, "t", sandbox)
+    if not chunk then
+        return false, err
+    end
+    -- Ensure sandboxing on LuaJIT builds without LUA52COMPAT
+    if setfenv then
+        setfenv(chunk, sandbox)
+    end
+    local ok, data = pcall(chunk)
+    if not ok or type(data) ~= "table" then
+        return false, ok and "settings file did not return a table" or data
+    end
+    return true, data
+end
+
 --- Opens a settings file.
 function LuaSettings:open(file_path)
     local new = LuaSettings:extend{
@@ -28,13 +57,13 @@ function LuaSettings:open(file_path)
     -- so logger.warn() only if there was an existing file
     local existing = lfs.attributes(new.file, "mode") == "file"
 
-    ok, stored = pcall(dofile, new.file)
+    ok, stored = safeLoadSettingsFile(new.file)
     if ok and stored then
         new.data = stored
     else
-        if existing then logger.warn("LuaSettings: Failed reading", new.file, "(probably corrupted).") end
+        if existing then logger.warn("LuaSettings: Failed reading", new.file, "(probably corrupted or unsafe).") end
         -- Fallback to .old if it exists
-        ok, stored = pcall(dofile, new.file..".old")
+        ok, stored = safeLoadSettingsFile(new.file..".old")
         if ok and stored then
             if existing then logger.warn("LuaSettings: read from backup file", new.file..".old") end
             new.data = stored

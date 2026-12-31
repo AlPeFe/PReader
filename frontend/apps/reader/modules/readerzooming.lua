@@ -521,7 +521,9 @@ function ReaderZooming:onExitFlippingMode(zoom_mode)
     self.ui:handleEvent(Event:new("SetZoomMode", zoom_mode))
 end
 
-function ReaderZooming:getZoom(pageno)
+function ReaderZooming:getZoom(pageno, no_side_effects)
+    -- Avoid mutating self.view.use_bbox when called for prefetching/hinting a non-current page
+    local suppress_side_effects = no_side_effects or (pageno ~= nil and self.current_page ~= nil and pageno ~= self.current_page)
     -- check if we're in bbox mode and work on bbox if that's the case
     local zoom
     local page_size = self.ui.document:getNativePageDimensions(pageno)
@@ -531,13 +533,19 @@ function ReaderZooming:getZoom(pageno)
         -- See discussion in koreader/koreader#970.
         if ubbox_dimen.w <= page_size.w and ubbox_dimen.h <= page_size.h then
             page_size = ubbox_dimen
-            self.view:onBBoxUpdate(ubbox_dimen)
+            if not suppress_side_effects then
+                self.view:onBBoxUpdate(ubbox_dimen)
+            end
         else
-            self.view:onBBoxUpdate(nil)
+            if not suppress_side_effects then
+                self.view:onBBoxUpdate(nil)
+            end
         end
     else
         -- otherwise, operate on full page
-        self.view:onBBoxUpdate(nil)
+        if not suppress_side_effects then
+            self.view:onBBoxUpdate(nil)
+        end
     end
     -- calculate zoom value:
     local zoom_w = self.dimen.w
@@ -555,7 +563,11 @@ function ReaderZooming:getZoom(pageno)
         zoom_h = zoom_h / page_size.w
     end
     if self.zoom_mode == "content" or self.zoom_mode == "page" then
-        if zoom_w < zoom_h then
+        -- PReader: Auto double-page spread split scales landscape spreads to full portrait screen height
+        if self.ui.paging and self.ui.paging.shouldSplitSpreadPage and not self.view.page_scroll
+                and self.ui.paging:shouldSplitSpreadPage(pageno, page_size.w, page_size.h, self.dimen.w, self.dimen.h) then
+            zoom = zoom_h
+        elseif zoom_w < zoom_h then
             zoom = zoom_w
         else
             zoom = zoom_h

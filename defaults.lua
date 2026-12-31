@@ -4,8 +4,8 @@
 
 return {
 -- number of pages for hinting
--- default to pre-rendering 1 page
-DHINTCOUNT = 1,
+-- PReader: pre-render 2 pages ahead for instant zero-lag manga page turns
+DHINTCOUNT = 2,
 
 -- DjVu page rendering mode (used in djvu.c:drawPage())
 -- See comments in djvureader.lua:DJVUReader:select_render_mode()
@@ -77,7 +77,7 @@ DSWIPE_ZONE_BOTTOM_EDGE = { x = 0, y = 7/8, w = 1, h = 1/8},
 -- koptreader config defaults
 DKOPTREADER_CONFIG_FONT_SIZE = 1.0,        -- range from 0.1 to 3.0
 DKOPTREADER_CONFIG_TEXT_WRAP = 0,        -- 1 = on, 0 = off
-DKOPTREADER_CONFIG_TRIM_PAGE = 1,        -- 1 = auto, 0 = manual
+DKOPTREADER_CONFIG_TRIM_PAGE = 3,        -- 3 = none (fast manga rendering), 1 = auto, 0 = manual
 DKOPTREADER_CONFIG_DETECT_INDENT = 1,    -- 1 = enable, 0 = disable
 DKOPTREADER_CONFIG_DEFECT_SIZE = 1.0,    -- range from 0.0 to 3.0
 DKOPTREADER_CONFIG_PAGE_MARGIN = 0.10,    -- range from 0.0 to 1.0

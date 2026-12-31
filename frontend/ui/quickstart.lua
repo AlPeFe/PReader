@@ -52,9 +52,9 @@ local quickstart_guide = {}
 if Device:hasScreenKB() or Device:hasSymKey() then
     -- On Non-Touch kindle, not showing "Frontlight", showing specific section "Shortcuts"
     table.insert(quickstart_guide, _([[
-<div class="logo">![KOReader](resources/koreader.svg)</div>
+<div class="logo">![PReader](resources/koreader.svg)</div>
 
-# Quickstart guide
+# PReader Quickstart Guide (Kobo Clara Colour Manga Edition)
 
 * [User interface](#ui)
 * [User interface tips](#uitips)
@@ -66,14 +66,14 @@ if Device:hasScreenKB() or Device:hasSymKey() then
 * [More info](#more)
 
 ---
-You can access the complete user manual from [our GitHub page](https://github.com/koreader/koreader).
+PReader is a Kobo Clara Colour manga-focused fork of KOReader with Kaleido 3 hybrid color/B&W rendering, automatic double-page spread splitting, and built-in Komga bulk manga downloads. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) --insert toc
 else
     table.insert(quickstart_guide, _([[
-<div class="logo">![KOReader](resources/koreader.svg)</div>
+<div class="logo">![PReader](resources/koreader.svg)</div>
 
-# Quickstart guide
+# PReader Quickstart Guide (Kobo Clara Colour Manga Edition)
 
 * [User interface](#ui)
 * [User interface tips](#uitips)
@@ -85,7 +85,7 @@ else
 * [More info](#more)
 
 ---
-You can access the complete user manual from [our GitHub page](https://github.com/koreader/koreader).
+PReader is a Kobo Clara Colour manga-focused fork of KOReader with Kaleido 3 hybrid color/B&W rendering, automatic double-page spread splitting, and built-in Komga bulk manga downloads. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) -- insert toc
 end

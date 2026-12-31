@@ -1156,11 +1156,16 @@ function CloudStorage:syncCloud(item)
                     if not Trapper:info(text) then
                         break
                     end
-                    local code = self.provider.downloadFile(file.url, server.sync_dest_folder .. "/" .. file.text)
-                    if code == 200 then
-                        success_files = success_files + 1
-                    else
+                    local safe_name = util.getSafeFilename(file.text)
+                    if not safe_name or safe_name == "" or safe_name == "." or safe_name == ".." then
                         unsuccess_files = unsuccess_files + 1
+                    else
+                        local code = self.provider.downloadFile(file.url, server.sync_dest_folder .. "/" .. safe_name)
+                        if code == 200 then
+                            success_files = success_files + 1
+                        else
+                            unsuccess_files = unsuccess_files + 1
+                        end
                     end
                 end
             end

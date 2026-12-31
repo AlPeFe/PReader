@@ -377,13 +377,17 @@ function filemanagerutil.executeScript(file, caller_callback)
     }
     UIManager:show(script_is_running_msg)
     UIManager:scheduleIn(0.5, function()
+        local real_file = ffiUtil.realpath(file)
+        local quoted = real_file and ("'" .. real_file:gsub("'", "'\\''") .. "'")
         local rv
-        if Device:isAndroid() then
+        if not quoted then
+            rv = 256
+        elseif Device:isAndroid() then
             Device:setIgnoreInput(true)
-            rv = os.execute("sh " .. ffiUtil.realpath(file)) -- run by sh, because sdcard has no execute permissions
+            rv = os.execute("sh " .. quoted) -- run by sh, because sdcard has no execute permissions
             Device:setIgnoreInput(false)
         else
-            rv = os.execute(ffiUtil.realpath(file))
+            rv = os.execute(quoted)
         end
         UIManager:close(script_is_running_msg)
         if rv == 0 then

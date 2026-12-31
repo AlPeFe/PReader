@@ -133,11 +133,13 @@ function HttpAsync.fetch_url(url, redirect_count, headers)
     end
 
     if parsed.scheme == "https" then
+        local cafile = socketutil.getCACertBundle and socketutil.getCACertBundle()
         local ssl_params = {
             mode = "client",
             protocol = "any",
-            verify = "none",
-            options = {"all", "no_sslv2", "no_sslv3"},
+            verify = cafile and "peer" or "none",
+            cafile = cafile,
+            options = {"all", "no_sslv2", "no_sslv3", "no_tlsv1"},
         }
         local ssl_sock, wrap_err = ssl.wrap(sock, ssl_params)
         if not ssl_sock then
@@ -206,7 +208,26 @@ function HttpAsync.fetch_url(url, redirect_count, headers)
         sock:close()
         local location = resp_headers["location"]:gsub("\r$", "")
         local new_url = socket_url.absolute(url, location)
-        return HttpAsync.fetch_url(new_url, redirect_count + 1, headers)
+        local new_parsed = socket_url.parse(new_url)
+        if not new_parsed or not new_parsed.scheme then
+            return false, "invalid redirect url"
+        end
+        -- Block HTTPS -> HTTP protocol downgrade on redirects
+        if parsed.scheme == "https" and new_parsed.scheme ~= "https" then
+            return false, "refused insecure redirect downgrade"
+        end
+        -- Strip sensitive auth/cookie headers on cross-origin redirects
+        local next_headers = headers
+        if headers and (new_parsed.host ~= parsed.host or (new_parsed.port or (new_parsed.scheme == "https" and 443 or 80)) ~= port or new_parsed.scheme ~= parsed.scheme) then
+            next_headers = {}
+            for k, v in pairs(headers) do
+                local kl = type(k) == "string" and k:lower() or ""
+                if kl ~= "authorization" and kl ~= "authentication" and kl ~= "cookie" and kl ~= "x-api-key" and kl ~= "x-auth-key" then
+                    next_headers[k] = v
+                end
+            end
+        end
+        return HttpAsync.fetch_url(new_url, redirect_count + 1, next_headers)
     end
 
     if code and code >= 400 then

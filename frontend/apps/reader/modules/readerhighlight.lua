@@ -3040,7 +3040,7 @@ function ReaderHighlight:onReadSettings(config)
             end
         end
         local ext = util.getFileNameSuffix(self.ui.document.file)
-        G_reader_settings:initializeExtSettings("panel_zoom_enabled", {cbz = true, cbt = true})
+        G_reader_settings:initializeExtSettings("panel_zoom_enabled", {cbz = true, cbr = true, cbt = true})
         G_reader_settings:initializeExtSettings("panel_zoom_fallback_to_text_selection", {pdf = true})
         if config:has("panel_zoom_enabled") then
             self.panel_zoom_enabled = config:isTrue("panel_zoom_enabled")

@@ -8,13 +8,14 @@ os.setlocale("C", "numeric")
 io.write([[
 ---------------------------------------------
                 launching...
-  _  _____  ____                _
- | |/ / _ \|  _ \ ___  __ _  __| | ___ _ __
- | ' / | | | |_) / _ \/ _` |/ _` |/ _ \ '__|
- | . \ |_| |  _ <  __/ (_| | (_| |  __/ |
- |_|\_\___/|_| \_\___|\__,_|\__,_|\___|_|
+  ____  ____                _
+ |  _ \|  _ \ ___  __ _  __| | ___ _ __
+ | |_) | |_) / _ \/ _` |/ _` |/ _ \ '__|
+ |  __/|  _ <  __/ (_| | (_| |  __/ |
+ |_|   |_| \_\___|\__,_|\__,_|\___|_|
 
- It's a scroll... It's a codex... It's KOReader!
+ PReader — Kobo Clara Colour Manga Edition
+ (Fork of KOReader, licensed under AGPLv3)
 
  [*] Current time: ]], os.date("%x-%X"), "\n")
 
@@ -38,6 +39,58 @@ G_defaults = require("luadefaults"):open()
 local DataStorage = require("datastorage")
 G_reader_settings = require("luasettings"):open(
     DataStorage:getDataDir().."/settings.reader.lua")
+
+-- PReader first-boot defaults: optimized for Kobo Clara Colour (Kaleido 3 / 512MB RAM)
+-- and fast, low-RAM manga reading with Komga bundled & enabled by default.
+if G_reader_settings:hasNot("preader_defaults_applied") then
+    if G_reader_settings:hasNot("plugins_disabled") then
+        G_reader_settings:saveSetting("plugins_disabled", {
+            -- Dev / security-sensitive tools disabled by default
+            httpinspector = true,
+            terminal = true,
+            SSH = true,
+            -- Heavy / niche plugins disabled by default for faster boot & lower RAM on Clara Colour
+            archiveviewer = true,
+            autoturn = true,
+            batterystat = true,
+            bookshortcuts = true,
+            calibre = true,
+            cloudstorage = true,
+            docsettingtweak = true,
+            exporter = true,
+            japanese = true,
+            movetoarchive = true,
+            newsdownloader = true,
+            perceptionexpander = true,
+            qrclipboard = true,
+            systemstat = true,
+            texteditor = true,
+            timesync = true,
+            vocabbuilder = true,
+            wallabag = true,
+        })
+    end
+    local preader_init_defaults = {
+        color_rendering = true,
+        kopt_page_scroll = 0,
+        kopt_zoom_mode_genus = 4,
+        kopt_trim_page = 3,
+        kopt_hw_dithering = 0,
+        full_refresh_count = 10,
+        preader_kaleido_smart_mode = true,
+        preader_kaleido_derainbow_mode = "balanced",
+        preader_kaleido_saturation_boost = 1.28,
+        preader_kaleido_ghost_busting = true,
+        preader_kaleido_compact_bw = true,
+        manga_split_spreads = true,
+    }
+    for k, v in pairs(preader_init_defaults) do
+        if G_reader_settings:hasNot(k) then
+            G_reader_settings:saveSetting(k, v)
+        end
+    end
+    G_reader_settings:saveSetting("preader_defaults_applied", true)
+end
 
 local device_id = G_reader_settings:readSetting("device_id")
 if device_id == nil or device_id == "" then
@@ -96,7 +149,7 @@ local function showusage()
     print("If you don't pass any path, the File Manager will be opened")
     print("")
     print("This software is licensed under the AGPLv3.")
-    print("See http://github.com/koreader/koreader for more info.")
+    print("PReader (fork of KOReader): https://github.com/AlPeFe/PReader")
 end
 
 local function getPathFromURI(str)

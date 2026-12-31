@@ -43,6 +43,8 @@ local order = {
         "bookmarks_settings",
     },
     typeset = {
+        "preader_manga",
+        "----------------------------",
         "document_settings",
         "----------------------------",
         "set_render_style",
@@ -170,6 +172,8 @@ local order = {
         "long_press",
     },
     tools = {
+        "komga",
+        "----------------------------",
         "read_timer",
         "calibre",
         "exporter",

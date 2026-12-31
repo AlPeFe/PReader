@@ -45,6 +45,7 @@ local BUILTIN_PLUGINS = {
     ["httpinspector"] = true,
     ["japanese"] = true,
     ["keepalive"] = true,
+    ["komga"] = true,
     ["kosync"] = true,
     ["movetoarchive"] = true,
     ["newsdownloader"] = true,

@@ -1,0 +1,873 @@
+--[[--
+Pure LuaJIT FFI accelerated Kaleido 3 manga image analyzer, memory compactor,
+edge-preserving anti-rainbow screentone filter, ghost-busting refresh controller,
+and double-page spread navigation helpers for PReader (Kobo Clara Colour).
+--]]
+
+local bit = require("bit")
+local ffi = require("ffi")
+
+local band = bit.band
+local rshift = bit.rshift
+local arshift = bit.arshift
+local abs = math.abs
+local floor = math.floor
+local max = math.max
+local min = math.min
+
+-- Default BlitBuffer format constants matching KOReader's ffi/blitbuffer.lua.
+-- Resolved dynamically if ffi/blitbuffer is loaded.
+local DEFAULT_TYPES = {
+    TYPE_BB4 = 0,
+    TYPE_BB8 = 1,
+    TYPE_BB8A = 2,
+    TYPE_BBRGB16 = 3,
+    TYPE_BBRGB24 = 4,
+    TYPE_BBRGB32 = 5,
+}
+
+local function getBlitbuffer()
+    local loaded = package.loaded["ffi/blitbuffer"]
+    if loaded then
+        return loaded
+    end
+    local ok, mod = pcall(require, "ffi/blitbuffer")
+    if ok and type(mod) == "table" then
+        return mod
+    end
+    return DEFAULT_TYPES
+end
+
+local KaleidoManga = {
+    DEFAULT_STEP = 2,
+    DEFAULT_COLOR_TOLERANCE = 22,
+    DEFAULT_COLOR_RATIO_THRESHOLD = 0.0008, -- 0.08%, ignores tiny JPEG chroma noise
+    DEFAULT_DARK_LUMA_THRESHOLD = 48,
+    DEFAULT_SCREENTONE_DIFF_THRESHOLD = 28,
+    DEFAULT_SCREENTONE_RATIO_THRESHOLD = 0.015,
+    DEFAULT_SATURATION_BOOST = 1.28,
+    DEFAULT_SPREAD_THRESHOLD = 1.15,
+    DEFAULT_DARK_EXIT_PREV = 0.42,
+    DEFAULT_DARK_EXIT_CURR = 0.28,
+
+    DERAINBOW_STRENGTHS = {
+        off = 0.0,
+        balanced = 0.65,
+        strong = 0.92,
+    },
+}
+
+--- Return accurate byte size for a BlitBuffer (works with real KOReader BB and test mocks).
+function KaleidoManga.getBBByteSize(bb)
+    if not bb then
+        return 0
+    end
+    if type(bb.getSize) == "function" then
+        local sz = bb:getSize()
+        if type(sz) == "number" then
+            return sz
+        end
+    end
+    local stride = tonumber(bb.stride)
+    local h = tonumber(bb.h) or 0
+    if stride and h > 0 then
+        return stride * h
+    end
+    local w = tonumber(bb.w) or 0
+    local BB = getBlitbuffer()
+    local bb_type = bb.getType and bb:getType() or bb.fmt or BB.TYPE_BB8
+    local bpp = 1
+    if bb_type == BB.TYPE_BBRGB32 then
+        bpp = 4
+    elseif bb_type == BB.TYPE_BBRGB24 then
+        bpp = 3
+    elseif bb_type == BB.TYPE_BBRGB16 or bb_type == BB.TYPE_BB8A then
+        bpp = 2
+    end
+    return w * h * bpp
+end
+
+local function emptyAnalysis(w, h)
+    return {
+        is_colored = false,
+        color_ratio = 0.0,
+        avg_luma = 255.0,
+        dark_ratio = 0.0,
+        screentone_ratio = 0.0,
+        has_screentone = false,
+        sampled_pixels = 0,
+        width = w or 0,
+        height = h or 0,
+    }
+end
+
+local function checkScreentoneBlock(p00, p01, p10, p11, diff_thresh)
+    -- 2x2 diagonal checkerboard energy: zero on pure vertical/horizontal edges
+    -- and smooth gradients, large on alternating 1x1 checkerboards & 2x2 halftone dots.
+    local checker = abs((p00 + p11) - (p01 + p10))
+    if checker < diff_thresh * 2 then
+        return false
+    end
+    local h_diff = abs(p00 - p01) + abs(p10 - p11)
+    local v_diff = abs(p00 - p10) + abs(p01 - p11)
+    return h_diff >= diff_thresh and v_diff >= diff_thresh
+end
+
+--- Fast stride-sampled FFI pixel analyzer for Kaleido 3 pages.
+-- Detects color pages (ignoring JPEG chroma noise), dark splash pages,
+-- and fine manga halftones/screentones that trigger Kaleido 3 rainbow moire.
+-- @tparam BlitBuffer bb
+-- @tparam table|nil opts
+-- @treturn table analysis metadata
+function KaleidoManga.analyzeBlitBuffer(bb, opts)
+    if not bb then
+        return emptyAnalysis(0, 0)
+    end
+
+    local w = tonumber(bb.w) or 0
+    local h = tonumber(bb.h) or 0
+    if w <= 0 or h <= 0 then
+        return emptyAnalysis(w, h)
+    end
+
+    opts = opts or {}
+    local step = opts.step or KaleidoManga.DEFAULT_STEP
+    if step < 1 then step = 1 end
+    local color_tol = opts.color_tolerance or KaleidoManga.DEFAULT_COLOR_TOLERANCE
+    local color_ratio_thresh = opts.color_ratio_threshold or KaleidoManga.DEFAULT_COLOR_RATIO_THRESHOLD
+    local dark_luma_thresh = opts.dark_luma_threshold or KaleidoManga.DEFAULT_DARK_LUMA_THRESHOLD
+    local st_diff_thresh = opts.screentone_diff_threshold or KaleidoManga.DEFAULT_SCREENTONE_DIFF_THRESHOLD
+    local st_ratio_thresh = opts.screentone_ratio_threshold or KaleidoManga.DEFAULT_SCREENTONE_RATIO_THRESHOLD
+    local is_bgr = opts.is_bgr == true
+
+    local BB = getBlitbuffer()
+    local bb_type = (bb.getType and bb:getType()) or bb.fmt or BB.TYPE_BB8
+    local is_rgb32 = (bb_type == BB.TYPE_BBRGB32)
+    local is_rgb24 = (bb_type == BB.TYPE_BBRGB24)
+    local is_bb8 = (bb_type == BB.TYPE_BB8)
+
+    local bpp
+    if is_rgb32 then
+        bpp = 4
+    elseif is_rgb24 then
+        bpp = 3
+    elseif is_bb8 then
+        bpp = 1
+    else
+        -- Unsupported pixel format (e.g., BB4 / RGB16): return safe defaults
+        return emptyAnalysis(w, h)
+    end
+
+    local stride = tonumber(bb.stride) or (w * bpp)
+    if stride < w * bpp then
+        return emptyAnalysis(w, h)
+    end
+
+    local sampled = 0
+    local color_pixels = 0
+    local dark_pixels = 0
+    local screentone_blocks = 0
+    local luma_sum = 0
+
+    local y_limit = (h >= 2) and (h - 2) or 0
+    local x_limit = (w >= 2) and (w - 2) or 0
+    local can_check_st = (w >= 2 and h >= 2)
+
+    if type(bb.data) == "cdata" then
+        local ptr = ffi.cast("const uint8_t*", bb.data)
+
+        if is_bb8 then
+            for y = 0, y_limit, step do
+                local row0 = y * stride
+                local row1 = row0 + stride
+                for x = 0, x_limit, step do
+                    local p00 = ptr[row0 + x]
+                    sampled = sampled + 1
+                    luma_sum = luma_sum + p00
+                    if p00 < dark_luma_thresh then
+                        dark_pixels = dark_pixels + 1
+                    end
+                    if can_check_st then
+                        local p01 = ptr[row0 + x + 1]
+                        local p10 = ptr[row1 + x]
+                        local p11 = ptr[row1 + x + 1]
+                        if checkScreentoneBlock(p00, p01, p10, p11, st_diff_thresh) then
+                            screentone_blocks = screentone_blocks + 1
+                        end
+                    end
+                end
+            end
+        else
+            -- RGB32 (bpp=4) or RGB24 (bpp=3)
+            local r_off = is_bgr and 2 or 0
+            local g_off = 1
+            local b_off = is_bgr and 0 or 2
+
+            for y = 0, y_limit, step do
+                local row0 = y * stride
+                local row1 = row0 + stride
+                for x = 0, x_limit, step do
+                    local idx00 = row0 + x * bpp
+                    local r00 = ptr[idx00 + r_off]
+                    local g00 = ptr[idx00 + g_off]
+                    local b00 = ptr[idx00 + b_off]
+
+                    sampled = sampled + 1
+
+                    local d1 = r00 - g00
+                    if d1 < 0 then d1 = -d1 end
+                    local d2 = r00 - b00
+                    if d2 < 0 then d2 = -d2 end
+                    local d3 = g00 - b00
+                    if d3 < 0 then d3 = -d3 end
+                    if d1 > color_tol or d2 > color_tol or d3 > color_tol then
+                        color_pixels = color_pixels + 1
+                    end
+
+                    local p00 = rshift(77 * r00 + 150 * g00 + 29 * b00 + 128, 8)
+                    luma_sum = luma_sum + p00
+                    if p00 < dark_luma_thresh then
+                        dark_pixels = dark_pixels + 1
+                    end
+
+                    if can_check_st then
+                        local idx01 = idx00 + bpp
+                        local idx10 = row1 + x * bpp
+                        local idx11 = idx10 + bpp
+
+                        local p01 = rshift(77 * ptr[idx01 + r_off] + 150 * ptr[idx01 + g_off] + 29 * ptr[idx01 + b_off] + 128, 8)
+                        local p10 = rshift(77 * ptr[idx10 + r_off] + 150 * ptr[idx10 + g_off] + 29 * ptr[idx10 + b_off] + 128, 8)
+                        local p11 = rshift(77 * ptr[idx11 + r_off] + 150 * ptr[idx11 + g_off] + 29 * ptr[idx11 + b_off] + 128, 8)
+
+                        if checkScreentoneBlock(p00, p01, p10, p11, st_diff_thresh) then
+                            screentone_blocks = screentone_blocks + 1
+                        end
+                    end
+                end
+            end
+        end
+    elseif type(bb.data) == "table" then
+        -- Pure-Lua table fallback (supports 0-indexed or 1-indexed flat byte tables)
+        local data = bb.data
+        local base = (data[0] ~= nil) and 0 or 1
+
+        if is_bb8 then
+            for y = 0, y_limit, step do
+                local row0 = y * stride + base
+                local row1 = row0 + stride
+                for x = 0, x_limit, step do
+                    local p00 = data[row0 + x] or 0
+                    sampled = sampled + 1
+                    luma_sum = luma_sum + p00
+                    if p00 < dark_luma_thresh then
+                        dark_pixels = dark_pixels + 1
+                    end
+                    if can_check_st then
+                        local p01 = data[row0 + x + 1] or 0
+                        local p10 = data[row1 + x] or 0
+                        local p11 = data[row1 + x + 1] or 0
+                        if checkScreentoneBlock(p00, p01, p10, p11, st_diff_thresh) then
+                            screentone_blocks = screentone_blocks + 1
+                        end
+                    end
+                end
+            end
+        else
+            local r_off = is_bgr and 2 or 0
+            local g_off = 1
+            local b_off = is_bgr and 0 or 2
+
+            for y = 0, y_limit, step do
+                local row0 = y * stride + base
+                local row1 = row0 + stride
+                for x = 0, x_limit, step do
+                    local idx00 = row0 + x * bpp
+                    local r00 = data[idx00 + r_off] or 0
+                    local g00 = data[idx00 + g_off] or 0
+                    local b00 = data[idx00 + b_off] or 0
+
+                    sampled = sampled + 1
+
+                    if abs(r00 - g00) > color_tol or abs(r00 - b00) > color_tol or abs(g00 - b00) > color_tol then
+                        color_pixels = color_pixels + 1
+                    end
+
+                    local p00 = rshift(77 * r00 + 150 * g00 + 29 * b00 + 128, 8)
+                    luma_sum = luma_sum + p00
+                    if p00 < dark_luma_thresh then
+                        dark_pixels = dark_pixels + 1
+                    end
+
+                    if can_check_st then
+                        local idx01 = idx00 + bpp
+                        local idx10 = row1 + x * bpp
+                        local idx11 = idx10 + bpp
+
+                        local p01 = rshift(77 * (data[idx01 + r_off] or 0) + 150 * (data[idx01 + g_off] or 0) + 29 * (data[idx01 + b_off] or 0) + 128, 8)
+                        local p10 = rshift(77 * (data[idx10 + r_off] or 0) + 150 * (data[idx10 + g_off] or 0) + 29 * (data[idx10 + b_off] or 0) + 128, 8)
+                        local p11 = rshift(77 * (data[idx11 + r_off] or 0) + 150 * (data[idx11 + g_off] or 0) + 29 * (data[idx11 + b_off] or 0) + 128, 8)
+
+                        if checkScreentoneBlock(p00, p01, p10, p11, st_diff_thresh) then
+                            screentone_blocks = screentone_blocks + 1
+                        end
+                    end
+                end
+            end
+        end
+    else
+        return emptyAnalysis(w, h)
+    end
+
+    if sampled == 0 then
+        return emptyAnalysis(w, h)
+    end
+
+    local color_ratio = color_pixels / sampled
+    local avg_luma = luma_sum / sampled
+    local dark_ratio = dark_pixels / sampled
+    local screentone_ratio = screentone_blocks / sampled
+
+    return {
+        is_colored = color_ratio > color_ratio_thresh,
+        color_ratio = color_ratio,
+        avg_luma = avg_luma,
+        dark_ratio = dark_ratio,
+        screentone_ratio = screentone_ratio,
+        has_screentone = screentone_ratio >= st_ratio_thresh,
+        sampled_pixels = sampled,
+        width = w,
+        height = h,
+    }
+end
+
+--- Edge-preserving diagonal anti-moire filter on an 8-bit TYPE_BB8 BlitBuffer in place.
+-- Uses only two scanline ring buffers (~2 KB RAM at 1072px width, zero FFT allocation).
+-- Applies the diagonal notch kernel [1,2,1; 2,4,2; 1,2,1]/16 ONLY on pixels exhibiting
+-- 2D halftone/checkerboard oscillation with low monotonic edge gradient, keeping crisp
+-- vertical/horizontal black line art, speech bubble borders, and kanji strokes untouched.
+-- @tparam BlitBuffer bb TYPE_BB8 buffer
+-- @tparam number strength blend factor in [0.0, 1.0]
+-- @treturn BlitBuffer bb
+function KaleidoManga.derainbowBB8InPlace(bb, strength)
+    if not bb then
+        return bb
+    end
+    strength = tonumber(strength) or 0.65
+    if strength <= 0 then
+        return bb
+    end
+    if strength > 1.0 then
+        strength = 1.0
+    end
+
+    local w = tonumber(bb.w) or 0
+    local h = tonumber(bb.h) or 0
+    if w < 3 or h < 3 then
+        return bb
+    end
+
+    local stride = tonumber(bb.stride) or w
+    if stride < w then
+        return bb
+    end
+
+    local s256 = floor(strength * 256 + 0.5)
+
+    if type(bb.data) == "cdata" then
+        local ptr = ffi.cast("uint8_t*", bb.data)
+        -- Two-line ring buffer: ~2 KB total at 1072px width
+        local prev_row = ffi.new("uint8_t[?]", w)
+        local curr_row = ffi.new("uint8_t[?]", w)
+
+        ffi.copy(prev_row, ptr, w)
+        ffi.copy(curr_row, ptr + stride, w)
+
+        for y = 1, h - 2 do
+            local dst = ptr + y * stride
+            local next_row = ptr + (y + 1) * stride
+
+            for x = 1, w - 2 do
+                local tl = prev_row[x - 1]
+                local tc = prev_row[x]
+                local tr = prev_row[x + 1]
+
+                local ml = curr_row[x - 1]
+                local cc = curr_row[x]
+                local mr = curr_row[x + 1]
+
+                local bl = next_row[x - 1]
+                local bc = next_row[x]
+                local br = next_row[x + 1]
+
+                -- Sobel monotonic edge gradient (high on step edges & strokes, ~0 on halftones)
+                local gx = (tr + 2 * mr + br) - (tl + 2 * ml + bl)
+                if gx < 0 then gx = -gx end
+                local gy = (bl + 2 * bc + br) - (tl + 2 * tc + tr)
+                if gy < 0 then gy = -gy end
+                local grad = rshift(gx > gy and gx or gy, 2)
+
+                if grad < 56 then
+                    -- Verify genuine 2D texture (rules out 1px vertical & horizontal black ink lines)
+                    local h_var = abs(tl - tc) + abs(tc - tr)
+                                + abs(ml - cc) + abs(cc - mr)
+                                + abs(bl - bc) + abs(bc - br)
+                    if h_var >= 80 then
+                        local v_var = abs(tl - ml) + abs(ml - bl)
+                                    + abs(tc - cc) + abs(cc - bc)
+                                    + abs(tr - mr) + abs(mr - br)
+                        if v_var >= 80 then
+                            local diag_osc = (tl + tr + bl + br) - (tc + bc + ml + mr)
+                            if diag_osc < 0 then diag_osc = -diag_osc end
+
+                            local osc_x = 2 * cc - (ml + mr)
+                            if osc_x < 0 then osc_x = -osc_x end
+                            local osc_y = 2 * cc - (tc + bc)
+                            if osc_y < 0 then osc_y = -osc_y end
+
+                            if diag_osc >= 48 or (osc_x >= 48 and osc_y >= 48) then
+                                local filtered = rshift(
+                                    tl + 2 * tc + tr
+                                    + 2 * ml + 4 * cc + 2 * mr
+                                    + bl + 2 * bc + br + 8,
+                                    4
+                                )
+                                local delta = filtered - cc
+                                local blended = cc + arshift(delta * s256 + (delta >= 0 and 128 or -128), 8)
+                                if blended < 0 then
+                                    blended = 0
+                                elseif blended > 255 then
+                                    blended = 255
+                                end
+                                dst[x] = blended
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Advance ring buffer without allocating
+            local tmp = prev_row
+            prev_row = curr_row
+            curr_row = tmp
+            if y < h - 2 then
+                ffi.copy(curr_row, next_row, w)
+            end
+        end
+    elseif type(bb.data) == "table" then
+        local data = bb.data
+        local base = (data[0] ~= nil) and 0 or 1
+        local prev_row = {}
+        local curr_row = {}
+
+        for x = 0, w - 1 do
+            prev_row[x] = data[base + x] or 0
+            curr_row[x] = data[base + stride + x] or 0
+        end
+
+        for y = 1, h - 2 do
+            local dst_off = base + y * stride
+            local next_off = base + (y + 1) * stride
+
+            for x = 1, w - 2 do
+                local tl = prev_row[x - 1]
+                local tc = prev_row[x]
+                local tr = prev_row[x + 1]
+
+                local ml = curr_row[x - 1]
+                local cc = curr_row[x]
+                local mr = curr_row[x + 1]
+
+                local bl = data[next_off + x - 1] or 0
+                local bc = data[next_off + x] or 0
+                local br = data[next_off + x + 1] or 0
+
+                local gx = abs((tr + 2 * mr + br) - (tl + 2 * ml + bl))
+                local gy = abs((bl + 2 * bc + br) - (tl + 2 * tc + tr))
+                local grad = rshift(max(gx, gy), 2)
+
+                if grad < 56 then
+                    local h_var = abs(tl - tc) + abs(tc - tr)
+                                + abs(ml - cc) + abs(cc - mr)
+                                + abs(bl - bc) + abs(bc - br)
+                    local v_var = abs(tl - ml) + abs(ml - bl)
+                                + abs(tc - cc) + abs(cc - bc)
+                                + abs(tr - mr) + abs(mr - br)
+                    if h_var >= 80 and v_var >= 80 then
+                        local diag_osc = abs((tl + tr + bl + br) - (tc + bc + ml + mr))
+                        local osc_x = abs(2 * cc - (ml + mr))
+                        local osc_y = abs(2 * cc - (tc + bc))
+                        if diag_osc >= 48 or (osc_x >= 48 and osc_y >= 48) then
+                            local filtered = rshift(
+                                tl + 2 * tc + tr
+                                + 2 * ml + 4 * cc + 2 * mr
+                                + bl + 2 * bc + br + 8,
+                                4
+                            )
+                            local blended = floor(cc + (filtered - cc) * strength + 0.5)
+                            data[dst_off + x] = max(0, min(255, blended))
+                        end
+                    end
+                end
+            end
+
+            local tmp = prev_row
+            prev_row = curr_row
+            curr_row = tmp
+            if y < h - 2 then
+                for x = 0, w - 1 do
+                    curr_row[x] = data[next_off + x] or 0
+                end
+            end
+        end
+    end
+
+    return bb
+end
+
+--- Compact a pure B&W 32bpp TYPE_BBRGB32 (or 24bpp) BlitBuffer into 8bpp TYPE_BB8 (4x RAM savings).
+-- Optionally runs the adaptive edge-preserving anti-rainbow filter in the same pipeline,
+-- and frees the old 32bpp buffer safely.
+-- @tparam BlitBuffer bb
+-- @tparam boolean is_bgr true on Kobo BGR32 framebuffers
+-- @tparam number|nil derainbow_strength optional strength in (0, 1]
+-- @tparam table|nil bb_factory optional BlitBuffer constructor table (defaults to ffi/blitbuffer)
+-- @treturn BlitBuffer new_bb
+-- @treturn number byte_size exact byte size (w * h)
+function KaleidoManga.compactRGB32ToBB8(bb, is_bgr, derainbow_strength, bb_factory)
+    if not bb then
+        return nil, 0
+    end
+
+    local BB = bb_factory or getBlitbuffer()
+    local w = tonumber(bb.w) or 0
+    local h = tonumber(bb.h) or 0
+    if w <= 0 or h <= 0 then
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    local bb_type = (bb.getType and bb:getType()) or bb.fmt
+    if bb_type == BB.TYPE_BB8 then
+        if derainbow_strength and derainbow_strength > 0 then
+            KaleidoManga.derainbowBB8InPlace(bb, derainbow_strength)
+        end
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    local bpp
+    if bb_type == BB.TYPE_BBRGB32 then
+        bpp = 4
+    elseif bb_type == BB.TYPE_BBRGB24 then
+        bpp = 3
+    else
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    local new_bb_fn = BB.new or (bb.new and function(nw, nh, fmt) return bb.new(nw, nh, fmt) end)
+    if not new_bb_fn then
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    local new_bb = new_bb_fn(w, h, BB.TYPE_BB8)
+    if not new_bb then
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    local src_stride = tonumber(bb.stride) or (w * bpp)
+    local dst_stride = tonumber(new_bb.stride) or w
+    local r_off = is_bgr and 2 or 0
+    local g_off = 1
+    local b_off = is_bgr and 0 or 2
+
+    if type(bb.data) == "cdata" and type(new_bb.data) == "cdata" then
+        local src = ffi.cast("const uint8_t*", bb.data)
+        local dst = ffi.cast("uint8_t*", new_bb.data)
+
+        for y = 0, h - 1 do
+            local srow = y * src_stride
+            local drow = y * dst_stride
+            for x = 0, w - 1 do
+                local idx = srow + x * bpp
+                local r = src[idx + r_off]
+                local g = src[idx + g_off]
+                local b = src[idx + b_off]
+                dst[drow + x] = rshift(77 * r + 150 * g + 29 * b + 128, 8)
+            end
+        end
+    elseif type(bb.data) == "table" and type(new_bb.data) == "table" then
+        local src = bb.data
+        local dst = new_bb.data
+        local sbase = (src[0] ~= nil) and 0 or 1
+        local dbase = (dst[0] ~= nil) and 0 or 1
+
+        for y = 0, h - 1 do
+            local srow = sbase + y * src_stride
+            local drow = dbase + y * dst_stride
+            for x = 0, w - 1 do
+                local idx = srow + x * bpp
+                local r = src[idx + r_off] or 0
+                local g = src[idx + g_off] or 0
+                local b = src[idx + b_off] or 0
+                dst[drow + x] = rshift(77 * r + 150 * g + 29 * b + 128, 8)
+            end
+        end
+    else
+        -- Cannot copy pixel buffers; release new_bb and keep original safely
+        if new_bb.free then new_bb:free() end
+        return bb, KaleidoManga.getBBByteSize(bb)
+    end
+
+    if derainbow_strength and derainbow_strength > 0 then
+        KaleidoManga.derainbowBB8InPlace(new_bb, derainbow_strength)
+    end
+
+    if bb.free then
+        bb:free()
+    end
+
+    return new_bb, dst_stride * h
+end
+
+--- Apply saturation boost on color pages.
+-- Uses bb:adjustSaturation(factor) when available, otherwise falls back to an
+-- in-place LuaJIT FFI saturation pass on RGB32/RGB24 buffers.
+-- @tparam BlitBuffer bb
+-- @tparam number factor saturation multiplier (default 1.28)
+-- @tparam boolean|nil is_bgr true for BGR byte order
+-- @treturn BlitBuffer bb
+-- @treturn boolean applied
+function KaleidoManga.boostColorSaturation(bb, factor, is_bgr)
+    if not bb then
+        return bb, false
+    end
+    factor = tonumber(factor) or KaleidoManga.DEFAULT_SATURATION_BOOST
+    if abs(factor - 1.0) < 0.005 then
+        return bb, false
+    end
+
+    if type(bb.adjustSaturation) == "function" then
+        bb:adjustSaturation(factor)
+        return bb, true
+    end
+
+    local BB = getBlitbuffer()
+    local bb_type = (bb.getType and bb:getType()) or bb.fmt
+    local bpp
+    if bb_type == BB.TYPE_BBRGB32 then
+        bpp = 4
+    elseif bb_type == BB.TYPE_BBRGB24 then
+        bpp = 3
+    else
+        return bb, false
+    end
+
+    local w = tonumber(bb.w) or 0
+    local h = tonumber(bb.h) or 0
+    local stride = tonumber(bb.stride) or (w * bpp)
+    if w <= 0 or h <= 0 or stride < w * bpp then
+        return bb, false
+    end
+
+    local r_off = is_bgr and 2 or 0
+    local g_off = 1
+    local b_off = is_bgr and 0 or 2
+    local f256 = floor(factor * 256 + 0.5)
+
+    if type(bb.data) == "cdata" then
+        local ptr = ffi.cast("uint8_t*", bb.data)
+        for y = 0, h - 1 do
+            local row = y * stride
+            for x = 0, w - 1 do
+                local idx = row + x * bpp
+                local r = ptr[idx + r_off]
+                local g = ptr[idx + g_off]
+                local b = ptr[idx + b_off]
+                if r ~= g or g ~= b then
+                    local luma = rshift(77 * r + 150 * g + 29 * b + 128, 8)
+                    local nr = luma + arshift((r - luma) * f256, 8)
+                    local ng = luma + arshift((g - luma) * f256, 8)
+                    local nb = luma + arshift((b - luma) * f256, 8)
+                    if nr < 0 then nr = 0 elseif nr > 255 then nr = 255 end
+                    if ng < 0 then ng = 0 elseif ng > 255 then ng = 255 end
+                    if nb < 0 then nb = 0 elseif nb > 255 then nb = 255 end
+                    ptr[idx + r_off] = nr
+                    ptr[idx + g_off] = ng
+                    ptr[idx + b_off] = nb
+                end
+            end
+        end
+        return bb, true
+    elseif type(bb.data) == "table" then
+        local data = bb.data
+        local base = (data[0] ~= nil) and 0 or 1
+        for y = 0, h - 1 do
+            local row = base + y * stride
+            for x = 0, w - 1 do
+                local idx = row + x * bpp
+                local r = data[idx + r_off] or 0
+                local g = data[idx + g_off] or 0
+                local b = data[idx + b_off] or 0
+                if r ~= g or g ~= b then
+                    local luma = rshift(77 * r + 150 * g + 29 * b + 128, 8)
+                    local nr = floor(luma + (r - luma) * factor + 0.5)
+                    local ng = floor(luma + (g - luma) * factor + 0.5)
+                    local nb = floor(luma + (b - luma) * factor + 0.5)
+                    data[idx + r_off] = max(0, min(255, nr))
+                    data[idx + g_off] = max(0, min(255, ng))
+                    data[idx + b_off] = max(0, min(255, nb))
+                end
+            end
+        end
+        return bb, true
+    end
+
+    return bb, false
+end
+
+--- Pure deterministic ghost-busting decision function for Kaleido 3 hybrid refreshes.
+-- @tparam table|nil prev_meta analysis metadata of the previous page
+-- @tparam table|nil curr_meta analysis metadata of the current page
+-- @tparam table|nil opts optional thresholds
+-- @treturn boolean should_flash
+-- @treturn string|nil reason ("color_enter", "color_exit", "dark_exit", or nil)
+function KaleidoManga.shouldForceFullRefresh(prev_meta, curr_meta, opts)
+    if not curr_meta then
+        return false, nil
+    end
+
+    opts = opts or {}
+    local dark_prev_thresh = opts.dark_exit_prev_threshold or KaleidoManga.DEFAULT_DARK_EXIT_PREV
+    local dark_curr_thresh = opts.dark_exit_curr_threshold or KaleidoManga.DEFAULT_DARK_EXIT_CURR
+
+    if curr_meta.is_colored then
+        return true, "color_enter"
+    end
+
+    if prev_meta and prev_meta.is_colored and not curr_meta.is_colored then
+        return true, "color_exit"
+    end
+
+    if prev_meta
+            and (prev_meta.dark_ratio or 0) >= dark_prev_thresh
+            and (curr_meta.dark_ratio or 0) <= dark_curr_thresh then
+        return true, "dark_exit"
+    end
+
+    return false, nil
+end
+
+--- Pure double-page spread detector (portrait screen + landscape wide page).
+-- @tparam number page_w
+-- @tparam number page_h
+-- @tparam number screen_w
+-- @tparam number screen_h
+-- @tparam number|nil threshold aspect ratio threshold (default 1.15)
+-- @treturn boolean
+function KaleidoManga.isDoubleSpread(page_w, page_h, screen_w, screen_h, threshold)
+    if not page_w or not page_h or not screen_w or not screen_h then
+        return false
+    end
+    if page_w <= 0 or page_h <= 0 or screen_w <= 0 or screen_h <= 0 then
+        return false
+    end
+    return (screen_h > screen_w) and (page_w > page_h * (threshold or KaleidoManga.DEFAULT_SPREAD_THRESHOLD))
+end
+
+--- Compute horizontal viewport origin for the active half of a split double-page spread.
+-- In RTL: half 1 = right half, half 2 = left half.
+-- In LTR: half 1 = left half, half 2 = right half.
+-- @tparam number page_x
+-- @tparam number page_w
+-- @tparam number view_w
+-- @tparam number half 1 or 2
+-- @tparam boolean is_rtl
+-- @treturn number x
+function KaleidoManga.getSpreadHalfOffsetX(page_x, page_w, view_w, half, is_rtl)
+    local max_x = page_x + max(0, page_w - view_w)
+    local show_right
+    if is_rtl then
+        show_right = (half ~= 2)
+    else
+        show_right = (half == 2)
+    end
+    return show_right and max_x or page_x
+end
+
+--- Pure RTL/LTR-agnostic virtual spread navigation step function.
+-- Handles advancing/stepping across mixed single pages and 2-half double spreads.
+-- @tparam number curr_page current 1-based page number
+-- @tparam number curr_half current virtual half (1 or 2)
+-- @tparam number diff +1 (forward) or -1 (backward)
+-- @tparam number num_pages total pages in document
+-- @tparam function is_spread_fn function(pageno) -> boolean
+-- @treturn table { page, half, turned_page, end_of_book, start_of_book }
+function KaleidoManga.stepSpreadNavigation(curr_page, curr_half, diff, num_pages, is_spread_fn)
+    curr_half = (curr_half == 2) and 2 or 1
+    local curr_is_spread = is_spread_fn and is_spread_fn(curr_page) or false
+
+    if diff > 0 then
+        if diff == 1 and curr_is_spread and curr_half == 1 then
+            return {
+                page = curr_page,
+                half = 2,
+                turned_page = false,
+                end_of_book = false,
+                start_of_book = false,
+            }
+        end
+        local next_page = curr_page + diff
+        if next_page > num_pages then
+            return {
+                page = curr_page,
+                half = curr_half,
+                turned_page = false,
+                end_of_book = true,
+                start_of_book = false,
+            }
+        end
+        return {
+            page = next_page,
+            half = 1,
+            turned_page = true,
+            end_of_book = false,
+            start_of_book = false,
+        }
+    elseif diff < 0 then
+        if diff == -1 and curr_is_spread and curr_half == 2 then
+            return {
+                page = curr_page,
+                half = 1,
+                turned_page = false,
+                end_of_book = false,
+                start_of_book = false,
+            }
+        end
+        local prev_page = curr_page + diff
+        if prev_page < 1 then
+            return {
+                page = curr_page,
+                half = curr_half,
+                turned_page = false,
+                end_of_book = false,
+                start_of_book = true,
+            }
+        end
+        local prev_is_spread = is_spread_fn and is_spread_fn(prev_page) or false
+        return {
+            page = prev_page,
+            half = (diff == -1 and prev_is_spread) and 2 or 1,
+            turned_page = true,
+            end_of_book = false,
+            start_of_book = false,
+        }
+    end
+
+    return {
+        page = curr_page,
+        half = curr_half,
+        turned_page = false,
+        end_of_book = false,
+        start_of_book = false,
+    }
+end
+
+return KaleidoManga

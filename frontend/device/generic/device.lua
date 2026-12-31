@@ -745,7 +745,11 @@ function Device:ping4(ip)
             -- NOTE: We can't rely on `ping -w`: it's not available in the old busybox build
             --       used on Legacy Kindles (K4 included). Bound the runtime ourselves by
             --       killing the ping after a timeout, which works with any ping implementation.
-            return os.execute(string.format([[ping -q -c1 %s >/dev/null &
+            -- Validate IPv4 address strictly before shell interpolation.
+            if type(ip) ~= "string" or not ip:match("^%d+%.%d+%.%d+%.%d+$") then
+                return false
+            end
+            return os.execute(string.format([[ping -q -c1 -- '%s' >/dev/null &
                                               pid=$!
                                               (sleep 2; kill $pid 2>/dev/null) &
                                               wait $pid 2>/dev/null

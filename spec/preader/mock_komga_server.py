@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Realistic local mock Komga REST API server (/api/v1/* and /api/v2/*) for PReader E2E tests."""
+
+import argparse
+import base64
+import io
+import json
+import sys
+import urllib.parse
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+API_KEY = "test-komga-secret-key-9999"
+BASIC_USER = "admin"
+BASIC_PASS = "supersecretpass"
+
+# Minimal valid JPEG bytes (SOI + APP0 + EOI)
+MINIMAL_JPEG = (
+    b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    b"\xff\xdb\x00C\x00" + b"\x08" * 64 + b"\xff\xd9"
+)
+
+
+def make_valid_cbz(label: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.jpg", MINIMAL_JPEG)
+        zf.writestr("meta.txt", f"Mock Komga chapter: {label}\n".encode("utf-8"))
+    return buf.getvalue()
+
+
+def make_valid_pdf(label: str) -> bytes:
+    return (
+        f"%PDF-1.4\n% Mock Komga PDF {label}\n"
+        "1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n"
+    ).encode("utf-8")
+
+
+def make_valid_cbr(label: str) -> bytes:
+    return b"Rar!\x1a\x07\x00MOCK_CBR_" + label.encode("utf-8")
+
+
+class MockKomgaState:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.file_request_counts = {}
+        self.libraries = [
+            {"id": "lib-manga", "name": "Manga", "unavailable": False},
+            {"id": "lib-comics", "name": "Comics", "unavailable": False},
+        ]
+        self.series = {
+            "ser-berserk": {
+                "id": "ser-berserk",
+                "libraryId": "lib-manga",
+                "name": "Berserk",
+                "lastModified": "2026-01-10T10:00:00Z",
+                "booksCount": 5,
+                "booksReadCount": 1,
+                "booksUnreadCount": 3,
+                "booksInProgressCount": 1,
+                "oneshot": False,
+                "metadata": {
+                    "title": "Berserk",
+                    "titleSort": "Berserk",
+                    "status": "ONGOING",
+                    "summary": "Dark fantasy manga by Kentaro Miura.",
+                    "readingDirection": "RIGHT_TO_LEFT",
+                    "genres": ["Action", "Dark Fantasy"],
+                    "tags": ["seinen"],
+                },
+                "booksMetadata": {
+                    "authors": [{"name": "Kentaro Miura", "role": "writer"}],
+                },
+            },
+            "ser-akira": {
+                "id": "ser-akira",
+                "libraryId": "lib-manga",
+                "name": "Akira",
+                "lastModified": "2026-01-11T10:00:00Z",
+                "booksCount": 3,
+                "booksReadCount": 0,
+                "booksUnreadCount": 3,
+                "booksInProgressCount": 0,
+                "oneshot": False,
+                "metadata": {
+                    "title": "Akira",
+                    "titleSort": "Akira",
+                    "status": "ENDED",
+                    "summary": "Neo-Tokyo cyberpunk classic.",
+                    "readingDirection": "RIGHT_TO_LEFT",
+                    "genres": ["Sci-Fi"],
+                    "tags": ["cyberpunk"],
+                },
+                "booksMetadata": {
+                    "authors": [{"name": "Katsuhiro Otomo", "role": "writer"}],
+                },
+            },
+            "ser-malicious": {
+                "id": "ser-malicious",
+                "libraryId": "lib-comics",
+                "name": "../../etc/passwd/CON",
+                "lastModified": "2026-01-12T10:00:00Z",
+                "booksCount": 2,
+                "booksReadCount": 0,
+                "booksUnreadCount": 2,
+                "booksInProgressCount": 0,
+                "oneshot": False,
+                "metadata": {
+                    "title": "../../etc/passwd/CON",
+                    "titleSort": "Malicious",
+                    "status": "ONGOING",
+                    "summary": "Path traversal test series.",
+                    "readingDirection": "LEFT_TO_RIGHT",
+                    "genres": [],
+                    "tags": [],
+                },
+                "booksMetadata": {"authors": []},
+            },
+            "ser-corrupt": {
+                "id": "ser-corrupt",
+                "libraryId": "lib-comics",
+                "name": "Corrupt Test",
+                "lastModified": "2026-01-13T10:00:00Z",
+                "booksCount": 1,
+                "booksReadCount": 0,
+                "booksUnreadCount": 1,
+                "booksInProgressCount": 0,
+                "oneshot": False,
+                "metadata": {
+                    "title": "Corrupt Test",
+                    "titleSort": "Corrupt Test",
+                    "status": "ONGOING",
+                    "summary": "Corrupted archive magic check.",
+                    "readingDirection": "LEFT_TO_RIGHT",
+                    "genres": [],
+                    "tags": [],
+                },
+                "booksMetadata": {"authors": []},
+            },
+        }
+
+        self.collections = {
+            "col-favorites": {
+                "id": "col-favorites",
+                "name": "Must Read Manga",
+                "ordered": True,
+                "seriesIds": ["ser-berserk", "ser-akira"],
+                "lastModified": "2026-01-14T10:00:00Z",
+            }
+        }
+
+        self.books = {}
+        self.book_files = {}
+        self.series_books_order = {
+            "ser-berserk": ["b-ber-1", "b-ber-2", "b-ber-3", "b-ber-4", "b-ber-5"],
+            "ser-akira": ["b-aki-1", "b-aki-2", "b-aki-3"],
+            "ser-malicious": ["b-mal-1", "b-mal-2"],
+            "ser-corrupt": ["b-cor-1"],
+        }
+
+        def add_book(
+            bid,
+            sid,
+            lib_id,
+            s_title,
+            num,
+            sort_num,
+            title,
+            media_type,
+            profile,
+            pages,
+            rp,
+            payload,
+            oneshot=False,
+        ):
+            self.books[bid] = {
+                "id": bid,
+                "seriesId": sid,
+                "libraryId": lib_id,
+                "seriesTitle": s_title,
+                "name": title,
+                "url": f"/manga/{title}",
+                "sizeBytes": len(payload),
+                "lastModified": "2026-01-15T12:00:00Z",
+                "oneshot": oneshot,
+                "media": {
+                    "mediaType": media_type,
+                    "mediaProfile": profile,
+                    "pagesCount": pages,
+                },
+                "metadata": {
+                    "title": title,
+                    "number": str(num),
+                    "numberSort": sort_num,
+                    "summary": f"Summary for {title}",
+                    "authors": [{"name": "Test Author", "role": "writer"}],
+                },
+                "readProgress": rp,
+            }
+            self.book_files[bid] = payload
+
+        # Berserk chapters (including completed, in-progress, transient-503, fractional 16.5, and PDF!)
+        add_book(
+            "b-ber-1", "ser-berserk", "lib-manga", "Berserk", "1", 1,
+            "The Black Swordsman", "application/zip", "DIVINA", 45,
+            {"page": 45, "completed": True, "readDate": "2026-01-01T12:00:00Z"},
+            make_valid_cbz("Berserk 1"),
+        )
+        add_book(
+            "b-ber-2", "ser-berserk", "lib-manga", "Berserk", "2", 2,
+            "The Brand", "application/zip", "DIVINA", 40,
+            {"page": 12, "completed": False, "readDate": "2026-01-02T12:00:00Z"},
+            make_valid_cbz("Berserk 2"),
+        )
+        # b-ber-3 triggers simulated transient HTTP 503 on first download attempt!
+        add_book(
+            "b-ber-3", "ser-berserk", "lib-manga", "Berserk", "3", 3,
+            "Guardians of Desire", "application/zip", "DIVINA", 38,
+            None,
+            make_valid_cbz("Berserk 3"),
+        )
+        add_book(
+            "b-ber-4", "ser-berserk", "lib-manga", "Berserk", "16.5", 16.5,
+            "Interlude", "application/zip", "DIVINA", 24,
+            None,
+            make_valid_cbz("Berserk 16.5"),
+        )
+        add_book(
+            "b-ber-5", "ser-berserk", "lib-manga", "Berserk", "17", 17,
+            "Artbook Guide", "application/pdf", "PDF", 60,
+            None,
+            make_valid_pdf("Berserk 17"),
+        )
+
+        # Akira multi-format chapters (.cbz, .cbr, .epub)
+        add_book(
+            "b-aki-1", "ser-akira", "lib-manga", "Akira", "1", 1,
+            "Volume 1", "application/zip", "DIVINA", 350,
+            None,
+            make_valid_cbz("Akira 1"),
+        )
+        add_book(
+            "b-aki-2", "ser-akira", "lib-manga", "Akira", "2", 2,
+            "Volume 2", "application/x-rar-compressed", "DIVINA", 300,
+            None,
+            make_valid_cbr("Akira 2"),
+        )
+        add_book(
+            "b-aki-3", "ser-akira", "lib-manga", "Akira", "3", 3,
+            "Volume 3 Novel", "application/epub+zip", "EPUB", 200,
+            None,
+            make_valid_cbz("Akira 3 EPUB"),
+        )
+
+        # Malicious path-traversal + colliding sort numbers
+        add_book(
+            "b-mal-1", "ser-malicious", "lib-comics", "../../etc/passwd/CON", "1", 1,
+            "../../../evil\x00chapter", "application/zip", "DIVINA", 10,
+            None,
+            make_valid_cbz("Malicious 1"),
+        )
+        add_book(
+            "b-mal-2", "ser-malicious", "lib-comics", "../../etc/passwd/CON", "1", 1,
+            "PRN", "application/zip", "DIVINA", 10,
+            None,
+            make_valid_cbz("Malicious 2"),
+        )
+
+        # Corrupted CBZ (invalid ZIP magic)
+        add_book(
+            "b-cor-1", "ser-corrupt", "lib-comics", "Corrupt Test", "1", 1,
+            "Broken Archive", "application/zip", "DIVINA", 5,
+            None,
+            b"NOT_A_ZIP_FILE_CORRUPTED_BYTES_1234567890",
+        )
+
+
+STATE = MockKomgaState()
+
+
+class MockKomgaHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass  # Keep test output clean
+
+    def _send_json(self, code: int, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(self, code: int, content_type: str, data: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_empty(self, code: int):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def _check_api_key(self) -> bool:
+        if self.headers.get("X-API-Key") == API_KEY:
+            return True
+        self._send_json(401, {"error": "Unauthorized"})
+        return False
+
+    def _check_basic_auth(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        expected = "Basic " + base64.b64encode(f"{BASIC_USER}:{BASIC_PASS}".encode()).decode()
+        if auth == expected:
+            return True
+        self._send_json(401, {"error": "Invalid Basic Auth"})
+        return False
+
+    def _read_json_body(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/__mock/stats":
+            self._send_json(200, {"file_request_counts": STATE.file_request_counts})
+            return
+
+        if not self._check_api_key():
+            return
+
+        if path in ("/api/v2/users/me", "/api/v1/users/me"):
+            self._send_json(200, {"id": "user-1", "email": "reader@komga.local", "roles": ["USER", "ADMIN"]})
+            return
+
+        if path == "/api/v1/libraries":
+            self._send_json(200, STATE.libraries)
+            return
+
+        if path == "/api/v1/series" or path == "/api/v1/series/new":
+            items = list(STATE.series.values())
+            lib_filter = qs.get("library_id", [None])[0]
+            if lib_filter:
+                items = [s for s in items if s["libraryId"] == lib_filter]
+            search = (qs.get("search", [""])[0] or "").lower()
+            if search:
+                items = [s for s in items if search in s["metadata"]["title"].lower()]
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path.startswith("/api/v1/series/"):
+            rest = path[len("/api/v1/series/"):]
+            parts = rest.split("/")
+            sid = urllib.parse.unquote(parts[0])
+            if sid not in STATE.series:
+                self._send_json(404, {"error": "Series not found"})
+                return
+            if len(parts) == 1:
+                self._send_json(200, STATE.series[sid])
+                return
+            if parts[1] == "books":
+                bids = STATE.series_books_order.get(sid, [])
+                books = [STATE.books[b] for b in bids if b in STATE.books]
+                self._send_json(200, {"content": books, "totalPages": 1, "totalElements": len(books), "number": 0})
+                return
+            if parts[1] == "thumbnail":
+                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                return
+
+        if path == "/api/v1/collections":
+            items = list(STATE.collections.values())
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path.startswith("/api/v1/collections/"):
+            rest = path[len("/api/v1/collections/"):]
+            parts = rest.split("/")
+            cid = urllib.parse.unquote(parts[0])
+            col = STATE.collections.get(cid)
+            if not col:
+                self._send_json(404, {"error": "Collection not found"})
+                return
+            if len(parts) >= 2 and parts[1] == "series":
+                items = [STATE.series[sid] for sid in col["seriesIds"] if sid in STATE.series]
+                self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+                return
+            if len(parts) >= 2 and parts[1] == "thumbnail":
+                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                return
+
+        if path == "/api/v1/books/ondeck":
+            items = [STATE.books["b-ber-3"]]
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path == "/api/v1/books/latest":
+            items = [STATE.books["b-ber-5"], STATE.books["b-aki-3"]]
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path == "/api/v1/books":
+            items = list(STATE.books.values())
+            status = qs.get("read_status", [None])[0]
+            if status == "IN_PROGRESS":
+                items = [b for b in items if b["readProgress"] and not b["readProgress"]["completed"]]
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path.startswith("/api/v1/books/"):
+            rest = path[len("/api/v1/books/"):]
+            parts = rest.split("/")
+            bid = urllib.parse.unquote(parts[0])
+            book = STATE.books.get(bid)
+            if not book:
+                self._send_json(404, {"error": "Book not found"})
+                return
+            if len(parts) == 1:
+                self._send_json(200, book)
+                return
+            if parts[1] == "next":
+                order = STATE.series_books_order.get(book["seriesId"], [])
+                if bid in order:
+                    idx = order.index(bid)
+                    if idx + 1 < len(order):
+                        self._send_json(200, STATE.books[order[idx + 1]])
+                        return
+                self._send_json(404, {"error": "No next book"})
+                return
+            if parts[1] == "file":
+                cnt = STATE.file_request_counts.get(bid, 0) + 1
+                STATE.file_request_counts[bid] = cnt
+                # Simulate transient 503 failure on the first attempt of b-ber-3!
+                if bid == "b-ber-3" and cnt == 1:
+                    self._send_json(503, {"error": "Transient server busy"})
+                    return
+                payload = STATE.book_files[bid]
+                self._send_bytes(200, book["media"]["mediaType"], payload)
+                return
+            if parts[1] == "thumbnail":
+                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                return
+            if parts[1] == "pages":
+                if len(parts) == 2:
+                    self._send_json(200, [
+                        {"number": 1, "fileName": "001.jpg", "mediaType": "image/jpeg", "width": 800, "height": 1200}
+                    ])
+                    return
+                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                return
+
+        self._send_json(404, {"error": f"Unknown GET path: {path}"})
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path == "/__mock/reset":
+            STATE.reset()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/api/v2/users/me/api-keys":
+            if not self._check_basic_auth():
+                return
+            body = self._read_json_body()
+            self._send_json(201, {
+                "id": "key-generated-1",
+                "key": API_KEY,
+                "comment": body.get("comment", "PReader"),
+            })
+            return
+
+        if not self._check_api_key():
+            return
+
+        if path == "/api/v1/books/list":
+            items = [b for b in STATE.books.values() if b.get("oneshot")]
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path.startswith("/api/v1/series/") and path.endswith("/read-progress"):
+            sid = urllib.parse.unquote(path[len("/api/v1/series/"):-len("/read-progress")])
+            if sid not in STATE.series:
+                self._send_json(404, {"error": "Series not found"})
+                return
+            for bid in STATE.series_books_order.get(sid, []):
+                b = STATE.books[bid]
+                b["readProgress"] = {"page": b["media"]["pagesCount"], "completed": True, "readDate": "2026-02-01T00:00:00Z"}
+            s = STATE.series[sid]
+            s["booksReadCount"] = s["booksCount"]
+            s["booksUnreadCount"] = 0
+            s["booksInProgressCount"] = 0
+            self._send_empty(204)
+            return
+
+        self._send_json(404, {"error": f"Unknown POST path: {path}"})
+
+    def do_PATCH(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._check_api_key():
+            return
+
+        if path.startswith("/api/v1/books/") and path.endswith("/read-progress"):
+            bid = urllib.parse.unquote(path[len("/api/v1/books/"):-len("/read-progress")])
+            book = STATE.books.get(bid)
+            if not book:
+                self._send_json(404, {"error": "Book not found"})
+                return
+            body = self._read_json_body()
+            page = int(body.get("page") or book["media"]["pagesCount"] or 1)
+            completed = bool(body.get("completed", False))
+            book["readProgress"] = {
+                "page": page,
+                "completed": completed,
+                "readDate": "2026-02-01T12:00:00Z",
+            }
+            self._send_empty(204)
+            return
+
+        self._send_json(404, {"error": f"Unknown PATCH path: {path}"})
+
+    def do_DELETE(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if not self._check_api_key():
+            return
+
+        if path.startswith("/api/v1/books/") and path.endswith("/read-progress"):
+            bid = urllib.parse.unquote(path[len("/api/v1/books/"):-len("/read-progress")])
+            book = STATE.books.get(bid)
+            if not book:
+                self._send_json(404, {"error": "Book not found"})
+                return
+            book["readProgress"] = None
+            self._send_empty(204)
+            return
+
+        if path.startswith("/api/v1/series/") and path.endswith("/read-progress"):
+            sid = urllib.parse.unquote(path[len("/api/v1/series/"):-len("/read-progress")])
+            if sid not in STATE.series:
+                self._send_json(404, {"error": "Series not found"})
+                return
+            for bid in STATE.series_books_order.get(sid, []):
+                STATE.books[bid]["readProgress"] = None
+            s = STATE.series[sid]
+            s["booksReadCount"] = 0
+            s["booksUnreadCount"] = s["booksCount"]
+            s["booksInProgressCount"] = 0
+            self._send_empty(204)
+            return
+
+        self._send_json(404, {"error": f"Unknown DELETE path: {path}"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Mock Komga REST API server")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+
+    server = ThreadingHTTPServer((args.host, args.port), MockKomgaHandler)
+    actual_port = server.server_address[1]
+    print(f"READY {actual_port}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

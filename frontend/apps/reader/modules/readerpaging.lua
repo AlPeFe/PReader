@@ -3,6 +3,7 @@ local Device = require("device")
 local Event = require("ui/event")
 local Geom = require("ui/geometry")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local KaleidoManga = require("ui/kaleido_manga")
 local Math = require("optmath")
 local UIManager = require("ui/uimanager")
 local bit = require("bit")
@@ -36,6 +37,11 @@ local ReaderPaging = InputContainer:extend{
     page_flipping_mode = false,
     bookmark_flipping_mode = false,
     flip_steps = {0, 1, 2, 5, 10, 20, 50, 100},
+
+    -- PReader auto double-page spread split state
+    manga_split_spreads = false,
+    _spread_half = 1,
+    _full_spread_override_page = nil,
 }
 
 function ReaderPaging:init()
@@ -154,8 +160,93 @@ function ReaderPaging:setupTouchZones()
     })
 end
 
+function ReaderPaging:isSpreadRTL()
+    if self.view and self.view.inverse_reading_order then
+        return true
+    end
+    local cfg = self.ui and self.ui.document and self.ui.document.configurable
+    return cfg and cfg.writing_direction and cfg.writing_direction > 0 or false
+end
+
+function ReaderPaging:getSpreadHalf()
+    return self._spread_half or 1
+end
+
+function ReaderPaging:isPageDoubleSpread(pageno, page_w, page_h, screen_w, screen_h)
+    if not pageno or pageno < 1 or pageno > self.number_of_pages then
+        return false
+    end
+    if not page_w or not page_h then
+        local dim = self.ui.document:getNativePageDimensions(pageno)
+        if not dim then return false end
+        page_w, page_h = dim.w, dim.h
+    end
+    if not screen_w or not screen_h then
+        local s = (self.view and self.view.dimen) or Screen:getSize()
+        if not s then return false end
+        screen_w, screen_h = s.w, s.h
+    end
+    return KaleidoManga.isDoubleSpread(page_w, page_h, screen_w, screen_h)
+end
+
+function ReaderPaging:shouldSplitSpreadPage(pageno, page_w, page_h, screen_w, screen_h)
+    if not self.manga_split_spreads then
+        return false
+    end
+    if self.view and self.view.page_scroll then
+        return false
+    end
+    if self.page_flipping_mode or self.bookmark_flipping_mode then
+        return false
+    end
+    if self._full_spread_override_page ~= nil and self._full_spread_override_page == pageno then
+        return false
+    end
+    local cfg = self.ui and self.ui.document and self.ui.document.configurable
+    if cfg and cfg.text_wrap == 1 then
+        return false
+    end
+    return self:isPageDoubleSpread(pageno, page_w, page_h, screen_w, screen_h)
+end
+
+function ReaderPaging:isActiveSpreadSplit(pageno)
+    local mode = self.zoom_mode or (self.view and self.view.zoom_mode)
+    if mode ~= "page" and mode ~= "content" then
+        return false
+    end
+    return self:shouldSplitSpreadPage(pageno or self.current_page)
+end
+
+function ReaderPaging:setMangaSplitSpreads(enabled)
+    self.manga_split_spreads = enabled and true or false
+    self._spread_half = 1
+    self._full_spread_override_page = nil
+    self.ui:handleEvent(Event:new("ReZoom"))
+    UIManager:setDirty(self.view.dialog, "partial")
+end
+
+function ReaderPaging:toggleFullSpreadForCurrentPage()
+    if self._full_spread_override_page == self.current_page then
+        self._full_spread_override_page = nil
+        self._spread_half = 1
+    else
+        self._full_spread_override_page = self.current_page
+    end
+    self.ui:handleEvent(Event:new("ReZoom"))
+    UIManager:setDirty(self.view.dialog, "partial")
+end
+
 function ReaderPaging:onReadSettings(config)
     self.page_positions = config:readSetting("page_positions") or {}
+    if config:has("manga_split_spreads") then
+        self.manga_split_spreads = config:isTrue("manga_split_spreads")
+    elseif config:isTrue("manga_mode") then
+        self.manga_split_spreads = true
+    else
+        self.manga_split_spreads = G_reader_settings:isTrue("manga_split_spreads")
+    end
+    self._spread_half = 1
+    self._full_spread_override_page = nil
     self:_gotoPage(config:readSetting("last_page") or 1)
     self.flipping_zoom_mode = config:readSetting("flipping_zoom_mode") or "page"
     self.flipping_scroll_mode = config:isTrue("flipping_scroll_mode")
@@ -977,6 +1068,47 @@ end
 
 function ReaderPaging:onGotoPageRel(diff, no_page_turn)
     logger.dbg("goto relative page:", diff)
+
+    -- PReader: Auto double-page spread split virtual half navigation (RTL & LTR aware)
+    local is_reflow = self.ui.document.configurable and self.ui.document.configurable.text_wrap == 1
+    if self.manga_split_spreads and not self.view.page_scroll and not is_reflow
+            and not self.page_flipping_mode and not self.bookmark_flipping_mode
+            and (diff == 1 or diff == -1)
+            and (self.zoom_mode == "page" or self.zoom_mode == "content")
+            and not self.ui.document:hasHiddenFlows()
+            and (self:shouldSplitSpreadPage(self.current_page)
+                 or self:shouldSplitSpreadPage(self.current_page + diff)) then
+        local step = KaleidoManga.stepSpreadNavigation(
+            self.current_page,
+            self._spread_half or 1,
+            diff,
+            self.number_of_pages,
+            function(p)
+                return self:shouldSplitSpreadPage(p)
+            end
+        )
+        if step.end_of_book then
+            if no_page_turn then return end
+            self.ui:handleEvent(Event:new("EndOfBook"))
+            return true
+        elseif step.start_of_book then
+            return true
+        elseif not step.turned_page then
+            -- Advance cleanly between half 1 and half 2 of the same spread page
+            self._spread_half = step.half
+            self.view:recalculate()
+            self.view.footer:maybeUpdateFooter({ "time", "additional_content" })
+            return true
+        else
+            if no_page_turn then return end
+            self._spread_half = step.half
+            self._keep_spread_half = true
+            self._full_spread_override_page = nil
+            self:_gotoPage(step.page)
+            return true
+        end
+    end
+
     local new_va = self.view.visible_area:copy()
     local x_pan_off, y_pan_off = 0, 0
     local right_to_left = self.ui.document.configurable.writing_direction and self.ui.document.configurable.writing_direction > 0
@@ -1159,6 +1291,12 @@ function ReaderPaging:_gotoPage(number, orig_mode)
     elseif number < 1 then
         logger.warn("page number too low: "..number.."!")
         number = 1
+    end
+    if self._keep_spread_half then
+        self._keep_spread_half = nil
+    else
+        self._spread_half = 1
+        self._full_spread_override_page = nil
     end
     -- this is an event to allow other controllers to be aware of this change
     self.ui:handleEvent(Event:new("PageUpdate", number, orig_mode))

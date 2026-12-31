@@ -122,6 +122,8 @@ local order = {
         "menu_activate",
     },
     tools = {
+        "komga",
+        "----------------------------",
         "read_timer",
         "calibre",
         "exporter",
@@ -164,6 +166,7 @@ local order = {
         "file_search_results",
         "find_book_in_calibre_catalog",
         "----------------------------",
+        "komga",
         "opds",
     },
     search_settings = {

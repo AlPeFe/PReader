@@ -23,22 +23,18 @@ local T = ffiUtil.template
 local ota_dir = DataStorage:getDataDir() .. "/ota/"
 
 local OTAManager = {
-    -- NOTE: Each URL *MUST* end with a /
+    -- PReader: HTTPS-only OTA mirror pointing to AlPeFe/PReader releases
+    -- (prevents upstream plaintext HTTP OTA from overwriting PReader).
     ota_servers = {
-        "http://ota.koreader.rocks/",
-        "https://github.com/koreader/koreader/releases/download/ota/",
-        "http://koreader-fr.ak-team.com/",
-        "http://koreader-pl.ak-team.com/",
-        "http://koreader-na.ak-team.com/",
-        "http://koreader.ak-team.com/",
+        "https://github.com/AlPeFe/PReader/releases/download/ota/",
     },
     ota_channels = {
         "stable",
         "nightly",
     },
-    kotasync_template = "koreader-%s-latest-%s.kotasync",
+    kotasync_template = "preader-%s-latest-%s.kotasync",
     kotasync_update_package = ota_dir .. "update.tar.xz",
-    link_template = "koreader-%s-latest-%s",
+    link_template = "preader-%s-latest-%s",
 }
 
 local ota_channels = {
@@ -212,7 +208,7 @@ function OTAManager:fetchAndProcessUpdate()
 
     if ota_version == 0 then
         UIManager:show(InfoMessage:new{
-            text = _("KOReader is up to date."),
+            text = _("PReader is up to date."),
         })
         return
     elseif ota_version == -1 then

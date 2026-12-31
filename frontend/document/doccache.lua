@@ -15,7 +15,17 @@ local DHINTCOUNT = G_defaults:readSetting("DHINTCOUNT")
 local function calcCacheMemSize()
     local min = G_defaults:readSetting("DGLOBAL_CACHE_SIZE_MINIMUM")
     local max = G_defaults:readSetting("DGLOBAL_CACHE_SIZE_MAXIMUM")
-    local memfree, _ = util.calcFreeMem() or 0, 0
+    local memfree, memtotal = util.calcFreeMem()
+    memfree = memfree or 0
+    -- PReader: On 512MB devices (e.g. Kobo Clara Colour / MT8113T), cap global cache
+    -- to 80 MiB (or user override) so Linux + MuPDF 32 MiB store + UI never hit OOM-killer.
+    local user_max = G_reader_settings and G_reader_settings:readSetting("global_cache_size_max")
+    if memtotal and memtotal <= 600 * 1024 * 1024 then
+        local low_ram_cap = user_max or (80 * 1024 * 1024)
+        max = math.min(max, low_ram_cap)
+    elseif user_max then
+        max = math.min(max, user_max)
+    end
     local calc = memfree * G_defaults:readSetting("DGLOBAL_CACHE_FREE_PROPORTION")
     return math.min(max, math.max(min, calc))
 end

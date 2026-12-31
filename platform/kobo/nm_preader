@@ -1,0 +1,9 @@
+# NickelMenu configuration for PReader on Kobo Clara Colour
+# Copy this file to: /mnt/onboard/.adds/nm/preader
+#
+# Option A (side-by-side install in /mnt/onboard/.adds/preader):
+menu_item :main :PReader :cmd_spawn :quiet:exec /mnt/onboard/.adds/preader/preader.sh
+menu_item :reader :PReader :cmd_spawn :quiet:exec /mnt/onboard/.adds/preader/preader.sh
+#
+# If you installed PReader as a drop-in replacement in /mnt/onboard/.adds/koreader,
+# change the path above to /mnt/onboard/.adds/koreader/koreader.sh

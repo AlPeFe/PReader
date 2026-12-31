@@ -55,7 +55,7 @@ common_info.report_bug = {
     keep_menu_open = true,
     callback = function(touchmenu_instance)
         local log_path = string.format("%s/%s", DataStorage:getDataDir(), "crash.log")
-        local common_msg = T(_("Please report bugs to \nhttps://github.com/koreader/koreader/issues\n\nVersion:\n%1\n\nDetected device:\n%2"),
+        local common_msg = T(_("Please report PReader bugs to \nhttps://github.com/AlPeFe/PReader/issues\n\nVersion:\n%1\n\nDetected device:\n%2"),
             Version:getCurrentRevision(), Device:info())
         local log_msg = T(_("Verbose logs will make our investigations easier. If possible, try to reproduce the issue while it's enabled, and attach %1 to your bug report."), log_path)
 
@@ -129,7 +129,7 @@ common_info.about = {
     keep_menu_open = true,
     callback = function()
         UIManager:show(InfoMessage:new{
-            text = T(_("KOReader %1\n\nA document viewer for E Ink devices.\n\nLicensed under Affero GPL v3. All dependencies are free software.\n\nhttp://koreader.rocks"), BD.ltr(Version:getCurrentRevision())),
+            text = T(_("PReader %1\n\nKobo Clara Colour Manga Edition.\nBuilt on KOReader with Kaleido 3 hybrid rendering, double-page spread splitting, and built-in Komga bulk manga client.\n\nLicensed under GNU Affero GPL v3.\n\nhttps://github.com/AlPeFe/PReader"), BD.ltr(Version:getCurrentRevision())),
             icon = "koreader",
         })
     end

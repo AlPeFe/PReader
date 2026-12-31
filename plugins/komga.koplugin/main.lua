@@ -1,0 +1,459 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+-- PReader Komga Manga Extension — Main Entry Point & KOReader Lifecycle Hooks
+-- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
+
+local ConfirmBox = require("ui/widget/confirmbox")
+local Dispatcher = require("dispatcher")
+local Event = require("ui/event")
+local InfoMessage = require("ui/widget/infomessage")
+local NetworkMgr = require("ui/network/manager")
+local Trapper = require("ui/trapper")
+local UIManager = require("ui/uimanager")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
+local logger = require("logger")
+local _ = require("gettext")
+local T = require("ffi/util").template
+
+local Settings = require("common/settings")
+local KomgaClient = require("api/komga_client")
+local CacheStore = require("storage/cache_store")
+local CoverCache = require("storage/cover_cache")
+local SyncEngine = require("domain/sync_engine")
+local DownloadQueue = require("domain/download_queue")
+local ReaderBridge = require("domain/reader_bridge")
+local Browser = require("ui/browser")
+local QueueDialog = require("ui/queue_dialog")
+local SettingsMenu = require("ui/settings_menu")
+
+local KomgaPlugin = WidgetContainer:extend{
+    name = "komga",
+    is_doc_only = false,
+}
+
+function KomgaPlugin:init()
+    self.settings = Settings.open()
+    self.cache = CacheStore.open()
+    self.cover_cache = CoverCache.new{
+        max_mb = self.settings:get("cover_cache_max_mb", 64),
+        max_files = self.settings:get("cover_cache_max_files", 500),
+    }
+
+    self.client = nil
+    self.sync_engine = SyncEngine.new{
+        cache = self.cache,
+        settings = self.settings,
+    }
+    self.queue = DownloadQueue.new{
+        cache = self.cache,
+        cover_cache = self.cover_cache,
+        sync_engine = self.sync_engine,
+        settings = self.settings,
+        on_prevent_standby = function()
+            if UIManager.preventStandby then pcall(UIManager.preventStandby, UIManager) end
+        end,
+        on_allow_standby = function()
+            if UIManager.allowStandby then pcall(UIManager.allowStandby, UIManager) end
+        end,
+        on_wifi_disable = function()
+            pcall(function()
+                if NetworkMgr and NetworkMgr.turnOffWifi then
+                    NetworkMgr:turnOffWifi()
+                    UIManager:show(InfoMessage:new{
+                        text = _("Komga batch download finished. Wi-Fi turned off."),
+                        timeout = 3,
+                    })
+                end
+            end)
+        end,
+    }
+    self.reader_bridge = ReaderBridge.new{
+        cache = self.cache,
+        queue = self.queue,
+        settings = self.settings,
+        sync_engine = self.sync_engine,
+    }
+
+    self:rebuildClient()
+
+    self.current_book_id = nil
+    self.last_page = nil
+    self.last_total_pages = nil
+
+    if self.ui and self.ui.menu then
+        self.ui.menu:registerToMainMenu(self)
+    end
+    self:registerDispatcherActions()
+
+    logger.info("KomgaPlugin: initialized (orphans cleaned:", tostring(self.queue.orphans_cleaned or 0), ")")
+end
+
+function KomgaPlugin:rebuildClient()
+    if self.settings:isConfigured() then
+        self.client = KomgaClient.new{
+            base_url = self.settings:get("server_url", "https://"),
+            api_key = self.settings:get("api_key", ""),
+            allow_insecure_tls = self.settings:get("allow_insecure_tls", false),
+            ca_bundle_path = self.settings:get("ca_bundle_path", ""),
+            block_timeout = self.settings:get("block_timeout", 15),
+            total_timeout = self.settings:get("total_timeout", -1),
+        }
+    else
+        self.client = nil
+    end
+    self.sync_engine:setClient(self.client)
+    self.queue:setClient(self.client)
+    self.reader_bridge:setClient(self.client)
+end
+
+function KomgaPlugin:registerDispatcherActions()
+    Dispatcher:registerAction("komga_browse", {
+        category = "none",
+        event = "KomgaBrowse",
+        title = _("Komga: Open Manga Hub"),
+        general = true,
+    })
+    Dispatcher:registerAction("komga_offline_library", {
+        category = "none",
+        event = "KomgaOfflineLibrary",
+        title = _("Komga: Downloaded / Offline Library"),
+        general = true,
+    })
+    Dispatcher:registerAction("komga_download_queue", {
+        category = "none",
+        event = "KomgaDownloadQueue",
+        title = _("Komga: Download Queue"),
+        general = true,
+    })
+    Dispatcher:registerAction("komga_sync_push", {
+        category = "none",
+        event = "KomgaPushProgress",
+        title = _("Komga: Push Reading Progress"),
+        reader = true,
+    })
+    Dispatcher:registerAction("komga_sync_pull", {
+        category = "none",
+        event = "KomgaPullProgress",
+        title = _("Komga: Pull Reading Progress"),
+        reader = true,
+    })
+end
+
+function KomgaPlugin:addToMainMenu(menu_items)
+    menu_items.komga = {
+        text = _("Komga Manga"),
+        sorting_hint = "search",
+        sub_item_table_func = function()
+            return SettingsMenu.buildMenuTable(self)
+        end,
+    }
+end
+
+function KomgaPlugin:showBrowser()
+    Browser.showHub(self)
+end
+
+function KomgaPlugin:showOfflineLibrary()
+    Browser.showOfflineLibrary(self)
+end
+
+function KomgaPlugin:showQueueDialog()
+    QueueDialog.show(self)
+end
+
+function KomgaPlugin:openBookFile(filepath)
+    if type(filepath) ~= "string" or filepath == "" then return end
+    local ReaderUI = require("apps/reader/readerui")
+    if ReaderUI and ReaderUI.showReader then
+        ReaderUI:showReader(filepath)
+    end
+end
+
+-- Run pending queue items interactively inside Trapper (cancellable on tap, standby prevented!).
+function KomgaPlugin:startQueueRunner(on_update, opts)
+    opts = opts or {}
+    if self.queue.running then return end
+
+    local function runBatch()
+        Trapper:wrap(function()
+            local total_to_run = self.queue:getStats().pending
+            local completed_now = 0
+            local last_ui_tick = 0
+
+            local stats = self.queue:runAll({
+                on_item_start = function(item)
+                    local go = Trapper:info(T(_("Downloading %1/%2: %3 #%4"),
+                        completed_now + 1, math.max(1, total_to_run),
+                        item.series_title ~= "" and item.series_title or "Komga",
+                        item.number ~= "" and item.number or "?"))
+                    if go == false then
+                        self.queue:cancelAll()
+                    end
+                    if on_update then pcall(on_update) end
+                end,
+                on_progress = function(item, bytes, total)
+                    local now = os.time()
+                    if now - last_ui_tick >= 1 then
+                        last_ui_tick = now
+                        local pct = (total and total > 0)
+                            and string.format(" (%d%%)", math.min(100, math.floor(bytes * 100 / total)))
+                            or string.format(" (%.1f MB)", bytes / (1024 * 1024))
+                        local go = Trapper:info(T(_("Downloading %1/%2: %3 #%4%5\nTap to cancel"),
+                            completed_now + 1, math.max(1, total_to_run),
+                            item.series_title ~= "" and item.series_title or "Komga",
+                            item.number ~= "" and item.number or "?", pct))
+                        if go == false then
+                            self.queue:cancelAll()
+                            return false
+                        end
+                    end
+                    return true
+                end,
+                on_item_done = function()
+                    completed_now = completed_now + 1
+                    if on_update then pcall(on_update) end
+                end,
+            })
+
+            Trapper:clear()
+            if on_update then pcall(on_update) end
+
+            if opts.open_book_id then
+                local lp = self.cache:getLocalPath(opts.open_book_id)
+                if lp then
+                    self:openBookFile(lp)
+                    return
+                end
+            end
+
+            if not opts.quiet then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("Komga Batch Complete\nDownloaded: %1 • Skipped: %2 • Failed: %3"),
+                        stats.done, stats.skipped, stats.failed),
+                    timeout = 3,
+                })
+            end
+        end)
+    end
+
+    if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+        if NetworkMgr.runWhenOnline then
+            NetworkMgr:runWhenOnline(runBatch)
+            return
+        end
+    end
+    runBatch()
+end
+
+-- Dispatcher event handlers
+function KomgaPlugin:onKomgaBrowse()
+    self:showBrowser()
+    return true
+end
+
+function KomgaPlugin:onKomgaOfflineLibrary()
+    self:showOfflineLibrary()
+    return true
+end
+
+function KomgaPlugin:onKomgaDownloadQueue()
+    self:showQueueDialog()
+    return true
+end
+
+function KomgaPlugin:onKomgaPushProgress()
+    if not self.current_book_id then
+        UIManager:show(InfoMessage:new{ text = _("This document is not linked to Komga."), timeout = 2 })
+        return true
+    end
+    local page = self:_currentPage()
+    local total = self:_totalPages()
+    local ok, err = self.sync_engine:pushProgress(self.current_book_id, page, total)
+    if ok then
+        UIManager:show(InfoMessage:new{ text = T(_("Komga progress saved (page %1/%2)."), page, total), timeout = 2 })
+    elseif err == "queued_offline" then
+        UIManager:show(InfoMessage:new{ text = _("Offline: progress queued to sync on reconnect."), timeout = 2 })
+    else
+        UIManager:show(InfoMessage:new{ text = T(_("Progress sync queued (%1)."), tostring(err)), timeout = 3 })
+    end
+    return true
+end
+
+function KomgaPlugin:onKomgaPullProgress()
+    if not self.current_book_id then
+        UIManager:show(InfoMessage:new{ text = _("This document is not linked to Komga."), timeout = 2 })
+        return true
+    end
+    self:_pullProgress(true)
+    return true
+end
+
+function KomgaPlugin:_currentPage()
+    if self.ui and self.ui.view and self.ui.view.state and self.ui.view.state.page then
+        return self.ui.view.state.page
+    end
+    return self.last_page or 1
+end
+
+function KomgaPlugin:_totalPages()
+    if self.ui and self.ui.document and self.ui.document.getPageCount then
+        local ok, cnt = pcall(self.ui.document.getPageCount, self.ui.document)
+        if ok and tonumber(cnt) then return tonumber(cnt) end
+    end
+    return self.last_total_pages or 0
+end
+
+function KomgaPlugin:_pullProgress(manual)
+    if not self.current_book_id or not self.settings:get("use_komga_sync", true) then return end
+    local res, err = self.sync_engine:pullProgress(self.current_book_id, self:_currentPage(), { manual = manual })
+    if not res then
+        if manual then
+            UIManager:show(InfoMessage:new{ text = T(_("Komga pull failed: %1"), tostring(err)), timeout = 3 })
+        end
+        return
+    end
+    if res.action == "jump" and res.remote_page then
+        UIManager:broadcastEvent(Event:new("GotoPage", res.remote_page))
+        if manual then
+            UIManager:show(InfoMessage:new{ text = T(_("Jumped to Komga page %1."), res.remote_page), timeout = 2 })
+        end
+    elseif res.action == "prompt" and res.remote_page then
+        UIManager:show(ConfirmBox:new{
+            text = res.remote_ahead
+                and T(_("Komga server is ahead at page %1. Jump there?"), res.remote_page)
+                or T(_("Komga server is at page %1. Jump there?"), res.remote_page),
+            ok_text = _("Jump"),
+            ok_callback = function()
+                UIManager:broadcastEvent(Event:new("GotoPage", res.remote_page))
+            end,
+        })
+    elseif manual then
+        UIManager:show(InfoMessage:new{ text = _("Already in sync with Komga."), timeout = 2 })
+    end
+end
+
+-- Reader Lifecycle Hooks
+function KomgaPlugin:onReaderReady()
+    local filepath = self.ui and self.ui.document and self.ui.document.file
+    if not filepath then return end
+
+    local book_id = self.sync_engine:getBookIdForFile(filepath)
+    self.current_book_id = book_id
+    if not book_id then return end
+
+    self.last_page = self:_currentPage()
+    self.last_total_pages = self:_totalPages()
+
+    -- 1. Auto-Manga Mode (RTL + PReader Manga Mode broadcast)
+    self.reader_bridge:applyAutoMangaMode(self.ui, book_id)
+
+    -- 2. Deferred progress pull + non-blocking next-N prefetch so opening stays instant!
+    UIManager:scheduleIn(1.5, function()
+        if self.current_book_id ~= book_id then return end
+        local is_online = NetworkMgr and NetworkMgr.isOnline and NetworkMgr:isOnline()
+        if is_online then
+            pcall(self._pullProgress, self, false)
+        end
+        local prefetch_n = self.settings:get("auto_prefetch_next", 2)
+        if prefetch_n > 0 then
+            local pref = self.reader_bridge:prefetchNextChapters(book_id, prefetch_n, is_online)
+            if pref.queued > 0 and is_online and not self.queue.running then
+                -- Drain prefetched chapters quietly in the background
+                UIManager:scheduleIn(0.5, function()
+                    self:startQueueRunner(nil, { quiet = true })
+                end)
+            end
+        end
+    end)
+end
+
+function KomgaPlugin:onPageUpdate(pageno)
+    if self.current_book_id and tonumber(pageno) then
+        self.last_page = tonumber(pageno)
+        self.last_total_pages = self:_totalPages()
+    end
+end
+
+function KomgaPlugin:onCloseDocument()
+    if not self.current_book_id then return end
+    local book_id = self.current_book_id
+    local page = self:_currentPage()
+    local total = self:_totalPages()
+
+    if self.settings:get("use_komga_sync", true) then
+        pcall(self.sync_engine.pushProgress, self.sync_engine, book_id, page, total)
+    end
+
+    -- Optional finished-chapter cleanup (keeps .sdr sidecars!)
+    local keep_recent = self.settings:get("keep_recent_chapters", 0)
+    if keep_recent > 0 then
+        local book = self.cache:getBook(book_id)
+        if book and book.seriesId and book.seriesId ~= "" then
+            pcall(self.reader_bridge.cleanupFinishedChapters, self.reader_bridge, book.seriesId, book_id, keep_recent)
+        end
+    end
+
+    self.current_book_id = nil
+end
+
+function KomgaPlugin:onSuspend()
+    if self.current_book_id and self.settings:get("use_komga_sync", true) then
+        pcall(self.sync_engine.pushProgress, self.sync_engine, self.current_book_id, self:_currentPage(), self:_totalPages())
+    end
+end
+
+function KomgaPlugin:onEndOfBook()
+    if not self.current_book_id then return end
+    local book_id = self.current_book_id
+    local total = self:_totalPages()
+
+    if self.settings:get("use_komga_sync", true) then
+        pcall(self.sync_engine.pushProgress, self.sync_engine, book_id, math.max(1, total), total, { completed = true })
+    end
+
+    local is_online = NetworkMgr and NetworkMgr.isOnline and NetworkMgr:isOnline()
+    local next_book = self.reader_bridge:resolveNextBook(book_id, is_online)
+    if not next_book then return end
+
+    local next_local = self.cache:getLocalPath(next_book.id)
+    local function openOrDownloadNext()
+        if next_local then
+            self:openBookFile(next_local)
+        elseif is_online and self.client then
+            local series_books = next_book.seriesId and self.cache:getBooksInSeries(next_book.seriesId) or { next_book }
+            self.queue:enqueueBooks({ next_book }, series_books)
+            self:startQueueRunner(nil, { open_book_id = next_book.id })
+        else
+            UIManager:show(InfoMessage:new{
+                text = _("Next chapter is not downloaded and device is offline."),
+                timeout = 3,
+            })
+        end
+    end
+
+    if self.settings:get("skip_end_of_book_prompt", false) and next_local then
+        openOrDownloadNext()
+        return true
+    end
+
+    UIManager:show(ConfirmBox:new{
+        text = next_local
+            and T(_("Open next chapter: %1?"), next_book.title or ("#" .. tostring(next_book.number)))
+            or T(_("Download & open next chapter: %1?"), next_book.title or ("#" .. tostring(next_book.number))),
+        ok_text = next_local and _("Open Next") or _("Download & Open"),
+        ok_callback = openOrDownloadNext,
+    })
+    return true
+end
+
+function KomgaPlugin:onNetworkConnected()
+    if self.settings:get("use_komga_sync", true) and self.cache:dirtyProgressCount() > 0 then
+        UIManager:scheduleIn(2, function()
+            local res = self.sync_engine:flushDirtyQueue()
+            if res.flushed > 0 then
+                logger.info("KomgaPlugin: flushed", res.flushed, "offline progress update(s) on reconnect")
+            end
+        end)
+    end
+end
+
+return KomgaPlugin

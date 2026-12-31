@@ -5,6 +5,7 @@ local DocCache = require("document/doccache")
 local DrawContext = require("ffi/drawcontext")
 local CanvasContext = require("document/canvascontext")
 local Geom = require("ui/geometry")
+local KaleidoManga = require("ui/kaleido_manga")
 local Math = require("optmath")
 local TileCacheItem = require("document/tilecacheitem")
 local lfs = require("libs/libkoreader-lfs")
@@ -407,6 +408,56 @@ function Document:getPagePartHash(pageno, zoom, rotation, gamma, saturation, rec
                     .."|"..saturation
 end
 
+function Document:_isKaleidoMangaEnabled()
+    if not self.render_color or self.is_djvu then
+        return false
+    end
+    if not (self.info and self.info.has_pages) then
+        return false
+    end
+    if G_reader_settings and not G_reader_settings:nilOrTrue("preader_kaleido_smart_mode") then
+        return false
+    end
+    return true
+end
+
+function Document:_applyKaleidoMangaPipeline(tile)
+    if not tile or not tile.bb then
+        return
+    end
+    local is_bgr = CanvasContext.is_bgr == true
+    local meta = KaleidoManga.analyzeBlitBuffer(tile.bb, { is_bgr = is_bgr })
+    tile.preader_meta = meta
+
+    local compact_bw = not G_reader_settings or G_reader_settings:nilOrTrue("preader_kaleido_compact_bw")
+    local derainbow_mode = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_derainbow_mode")) or "balanced"
+    local sat_boost = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_saturation_boost")) or KaleidoManga.DEFAULT_SATURATION_BOOST
+
+    if not meta.is_colored then
+        local dr_strength = 0
+        if meta.has_screentone and derainbow_mode ~= "off" then
+            dr_strength = KaleidoManga.DERAINBOW_STRENGTHS[derainbow_mode] or KaleidoManga.DERAINBOW_STRENGTHS.balanced
+        end
+        local bb_type = tile.bb.getType and tile.bb:getType()
+        if compact_bw and bb_type == Blitbuffer.TYPE_BBRGB32 then
+            local compact_bb = KaleidoManga.compactRGB32ToBB8(tile.bb, is_bgr, dr_strength)
+            if compact_bb then
+                tile.bb = compact_bb
+            end
+        elseif bb_type == Blitbuffer.TYPE_BB8 and dr_strength > 0 then
+            KaleidoManga.derainbowBB8InPlace(tile.bb, dr_strength)
+        end
+    else
+        if sat_boost and math.abs(sat_boost - 1.0) >= 0.005 then
+            KaleidoManga.boostColorSaturation(tile.bb, sat_boost, is_bgr)
+        end
+    end
+end
+
+function Document:getLastDrawnKaleidoMeta()
+    return self._last_drawn_meta
+end
+
 function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hinting)
     -- If rect contains a nested scaled_rect object, our caller handled scaling itself (e.g., drawPagePart)
     local is_prescaled = rect and rect.scaled_rect ~= nil or false
@@ -436,6 +487,11 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
         else
             return tile
         end
+    end
+
+    -- Proactively relieve RAM pressure before allocating a new page tile (prevents OOM on direct jumps)
+    if DocCache.memoryPressureCheck then
+        DocCache:memoryPressureCheck()
     end
 
     if hinting then
@@ -471,17 +527,6 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
         end
     end
 
-    -- Prepare our BB, and wrap it in a cache item for DocCache
-    tile = TileCacheItem:new{
-        persistent = not is_prescaled, -- we don't want to dump page fragments to disk (unnecessary, and it would confuse DocCache's heuristics)
-        doc_path = self.file,
-        created_ts = os.time(),
-        excerpt = size,
-        pageno = pageno,
-        bb = Blitbuffer.new(size.w, size.h, self.render_color and self.color_bb_type or nil)
-    }
-    tile.size = tonumber(tile.bb.stride) * tile.bb.h + 512 -- estimation
-
     -- We need a draw context
     local dc = DrawContext.new()
 
@@ -510,10 +555,44 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
 
     dc:setBackgroundCleanup((self.configurable.background_cleanup or 0) ~= 0)
 
-    -- And finally, render the page in our BB
+    -- Render the page: prefer zero-copy page:draw_new (MuPDF) to avoid 6.2MB redundant alloc + memcpy
     local page = self._document:openPage(pageno)
-    page:draw(dc, tile.bb, size.x, size.y, self.render_mode)
+    local bb
+    if page.draw_new and size.w > 0 and size.h > 0 then
+        local ok_draw, rendered_bb = pcall(page.draw_new, page, dc, size.w, size.h, size.x, size.y)
+        if ok_draw and rendered_bb then
+            bb = rendered_bb
+        else
+            logger.warn("Document:renderPage draw_new failed, falling back to draw:", rendered_bb)
+        end
+    end
+    if not bb then
+        bb = Blitbuffer.new(size.w, size.h, self.render_color and self.color_bb_type or nil)
+        page:draw(dc, bb, size.x, size.y, self.render_mode)
+    end
     page:close()
+
+    -- Wrap our BB in a cache item for DocCache
+    tile = TileCacheItem:new{
+        persistent = not is_prescaled, -- we don't want to dump page fragments to disk (unnecessary, and it would confuse DocCache's heuristics)
+        doc_path = self.file,
+        created_ts = os.time(),
+        excerpt = size,
+        pageno = pageno,
+        bb = bb,
+    }
+
+    -- PReader Kaleido 3 pipeline: classify B&W vs Color, compact B&W to 8bpp (4x RAM savings),
+    -- suppress screentone rainbow moire, and boost color saturation on color pages.
+    if self:_isKaleidoMangaEnabled() then
+        local ok_km, err_km = pcall(self._applyKaleidoMangaPipeline, self, tile)
+        if not ok_km then
+            logger.warn("KaleidoManga pipeline error:", err_km)
+        end
+    end
+
+    -- Compute accurate byte size AFTER potential 32bpp->8bpp compaction before LRU insertion
+    tile.size = KaleidoManga.getBBByteSize(tile.bb) + 512
     DocCache:insert(hash, tile)
 
     if hinting then
@@ -539,6 +618,13 @@ Draw page content to blitbuffer.
 --]]
 function Document:drawPage(target, x, y, rect, pageno, zoom, rotation, gamma, saturation)
     local tile = self:renderPage(pageno, rect, zoom, rotation, gamma, saturation)
+    if tile and not tile.preader_meta and self:_isKaleidoMangaEnabled() then
+        local ok_meta, meta = pcall(KaleidoManga.analyzeBlitBuffer, tile.bb, { is_bgr = CanvasContext.is_bgr == true })
+        if ok_meta and meta then
+            tile.preader_meta = meta
+        end
+    end
+    self._last_drawn_meta = tile and tile.preader_meta or nil
     -- Enable SW dithering if requested (only available in koptoptions)
     if self.sw_dithering then
         target:ditherblitFrom(tile.bb,
@@ -557,6 +643,13 @@ end
 
 function Document:drawPageInverted(target, x, y, rect, pageno, zoom, rotation, gamma, saturation)
     local tile = self:renderPage(pageno, rect, zoom, rotation, gamma, saturation)
+    if tile and not tile.preader_meta and self:_isKaleidoMangaEnabled() then
+        local ok_meta, meta = pcall(KaleidoManga.analyzeBlitBuffer, tile.bb, { is_bgr = CanvasContext.is_bgr == true })
+        if ok_meta and meta then
+            tile.preader_meta = meta
+        end
+    end
+    self._last_drawn_meta = tile and tile.preader_meta or nil
     target:invertblitFrom(tile.bb,
         x, y,
         rect.x - tile.excerpt.x,

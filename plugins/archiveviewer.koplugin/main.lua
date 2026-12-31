@@ -338,8 +338,28 @@ function ArchiveViewer:viewFile(filepath)
     end
 end
 
+local function isSafeArchiveEntryPath(p)
+    if type(p) ~= "string" or p == "" or p:find("%z") or p:sub(1, 1) == "/" or p:sub(1, 1) == "\\" then
+        return false
+    end
+    local normalized = p:gsub("\\", "/")
+    for seg in normalized:gmatch("[^/]+") do
+        if seg == ".." then
+            return false
+        end
+    end
+    return true
+end
+
 function ArchiveViewer:extractFile(filepath)
     local directory = self.extract_dir
+    if not isSafeArchiveEntryPath(filepath) then
+        UIManager:show(InfoMessage:new({
+            text = _("Refused to extract unsafe archive path."),
+            icon = "notice-warning",
+        }))
+        return
+    end
 
     self.fm_updated = self.arc:extractToPath(filepath, directory .. filepath)
 
@@ -354,7 +374,11 @@ function ArchiveViewer:extractAll()
 
     for entry in self.arc:iterate() do
         if entry.mode == "file" then
-            self.arc:extractToPath(entry.path, archive_dir .. entry.path)
+            if isSafeArchiveEntryPath(entry.path) then
+                self.arc:extractToPath(entry.path, archive_dir .. entry.path)
+            else
+                logger.warn("ArchiveViewer: skipped unsafe archive entry:", entry.path)
+            end
         end
     end
 

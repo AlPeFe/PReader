@@ -16,7 +16,7 @@ function ReaderHinting:onHintPage()
         if self.view.state.page + i <= self.document.info.number_of_pages then
             self.document:hintPage(
                 self.view.state.page + i,
-                self.zoom:getZoom(self.view.state.page + i),
+                self.zoom:getZoom(self.view.state.page + i, true),
                 self.view.state.rotation,
                 self.view.state.gamma,
                 self.view.state.saturation)

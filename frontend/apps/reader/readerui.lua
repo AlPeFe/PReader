@@ -44,6 +44,7 @@ local ReaderScrolling = require("apps/reader/modules/readerscrolling")
 local ReaderKeySelection = require("apps/reader/modules/readerkeyselection")
 local ReaderKoptListener = require("apps/reader/modules/readerkoptlistener")
 local ReaderLink = require("apps/reader/modules/readerlink")
+local ReaderManga = require("apps/reader/modules/readermanga")
 local ReaderMenu = require("apps/reader/modules/readermenu")
 local ReaderPageMap = require("apps/reader/modules/readerpagemap")
 local ReaderPanning = require("apps/reader/modules/readerpanning")
@@ -317,6 +318,13 @@ function ReaderUI:init()
         self:registerModule("hinting", ReaderHinting:new{
             dialog = self.dialog,
             zoom = self.zooming,
+            view = self.view,
+            ui = self,
+            document = self.document,
+        })
+        -- manga mode & Kaleido 3 controller
+        self:registerModule("manga", ReaderManga:new{
+            dialog = self.dialog,
             view = self.view,
             ui = self,
             document = self.document,

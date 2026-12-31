@@ -10,6 +10,7 @@ local Geom = require("ui/geometry")
 local Event = require("ui/event")
 local IconWidget = require("ui/widget/iconwidget")
 local InfoMessage = require("ui/widget/infomessage")
+local KaleidoManga = require("ui/kaleido_manga")
 local Notification = require("ui/widget/notification")
 local OverlapGroup = require("ui/widget/overlapgroup")
 local ReaderDogear = require("apps/reader/modules/readerdogear")
@@ -264,9 +265,35 @@ function ReaderView:paintTo(bb, x, y)
     -- Most pages should not require dithering, but the dithering flag is also used to engage Kaleido waveform modes,
     -- so we'll set the flag to true if any of our drawn highlights were in color.
     self.dialog.dithered = colorful
-    -- For KOpt, let the user choose.
+    -- For KOpt, let the user choose — or use PReader's Hybrid Kaleido 3 Refresh Controller on color e-ink!
     if self.ui.paging then
-        if self.document.hw_dithering then
+        local kaleido_meta = nil
+        if (Device:hasKaleidoWfm() or Device:hasColorScreen()) and Screen:isColorEnabled()
+                and G_reader_settings:nilOrTrue("preader_kaleido_smart_mode")
+                and self.document.getLastDrawnKaleidoMeta then
+            kaleido_meta = self.document:getLastDrawnKaleidoMeta()
+        end
+
+        if kaleido_meta then
+            if kaleido_meta.is_colored then
+                -- Engage GCC16 + CFA_EINK_G2 + Y8_Y4_S dithering on color pages
+                self.dialog.dithered = true
+            else
+                -- Crisp 300 PPI GLR16 on B&W manga pages (no CFA_EINK_G2 blur, no forced per-page flash)
+                self.dialog.dithered = colorful or false
+            end
+
+            if not self.page_scroll and self.state.drawn == false then
+                if G_reader_settings:nilOrTrue("preader_kaleido_ghost_busting") then
+                    local should_flash, reason = KaleidoManga.shouldForceFullRefresh(self._preader_last_meta, kaleido_meta)
+                    if should_flash then
+                        logger.dbg("KaleidoManga: forcing full refresh, reason:", reason)
+                        UIManager:setDirty(nil, "full")
+                    end
+                end
+                self._preader_last_meta = kaleido_meta
+            end
+        elseif self.document.hw_dithering then
             self.dialog.dithered = true
             -- On Kaleido panels, a dithered full refresh uses the flashing color waveform mode (GCC16),
             -- so request one the first time we paint a new page, like for CRe pages with images (but not in continuous view).
@@ -772,20 +799,33 @@ function ReaderView:recalculate()
         if self.footer_visible and not self.footer.settings.reclaim_height then
             self.visible_area.h = self.visible_area.h - self.footer:getHeight()
         end
-        if self.document.configurable.writing_direction == 0 then
-            -- starts from left of page_area
-            self.visible_area.x = self.page_area.x
-        else
-            -- start from right of page_area
-            self.visible_area.x = self.page_area.x + self.page_area.w - self.visible_area.w
-        end
-        -- Check if we are in zoom_bottom_to_top
-        if self.document.configurable.zoom_direction and self.document.configurable.zoom_direction >= 2 and self.document.configurable.zoom_direction <= 5 then
-            -- starts from bottom of page_area
-            self.visible_area.y = self.page_area.y + self.page_area.h - self.visible_area.h
-        else
-            -- starts from top of page_area
+        if not self.page_scroll and self.ui.paging.isActiveSpreadSplit
+                and self.ui.paging:isActiveSpreadSplit(self.state.page) then
+            -- PReader: position viewport on the active half of a split double-page spread
+            self.visible_area.x = KaleidoManga.getSpreadHalfOffsetX(
+                self.page_area.x,
+                self.page_area.w,
+                self.visible_area.w,
+                self.ui.paging:getSpreadHalf(),
+                self.ui.paging:isSpreadRTL()
+            )
             self.visible_area.y = self.page_area.y
+        else
+            if self.document.configurable.writing_direction == 0 then
+                -- starts from left of page_area
+                self.visible_area.x = self.page_area.x
+            else
+                -- start from right of page_area
+                self.visible_area.x = self.page_area.x + self.page_area.w - self.visible_area.w
+            end
+            -- Check if we are in zoom_bottom_to_top
+            if self.document.configurable.zoom_direction and self.document.configurable.zoom_direction >= 2 and self.document.configurable.zoom_direction <= 5 then
+                -- starts from bottom of page_area
+                self.visible_area.y = self.page_area.y + self.page_area.h - self.visible_area.h
+            else
+                -- starts from top of page_area
+                self.visible_area.y = self.page_area.y
+            end
         end
         if not self.page_scroll then
             -- and recalculate it according to page size

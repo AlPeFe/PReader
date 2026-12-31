@@ -1736,11 +1736,28 @@ local function extractDictionary(archive, extract_to)
         return false, string.format("mkdtemp(%s): %s", ffi.string(tmpdir), posix.strerror())
     end
     tmpdir = ffi.string(tmpdir)
-    -- Extract archive.
+    -- Extract archive with Zip Slip traversal protection.
     local arc = Archiver.Reader:new()
     ok = arc:open(archive)
     if ok then
+        local function isSafeArchivePath(p)
+            if type(p) ~= "string" or p == "" or p:find("%z") or p:sub(1, 1) == "/" or p:sub(1, 1) == "\\" then
+                return false
+            end
+            local normalized = p:gsub("\\", "/")
+            for seg in normalized:gmatch("[^/]+") do
+                if seg == ".." then
+                    return false
+                end
+            end
+            return true
+        end
         for entry in arc:iterate() do
+            if not isSafeArchivePath(entry.path) then
+                logger.warn("ReaderDictionary: skipped unsafe archive entry:", entry.path)
+                arc.err = "unsafe archive entry path"
+                break
+            end
             if not arc:extractToPath(entry.path, tmpdir.."/"..entry.path) then
                 break
             end
