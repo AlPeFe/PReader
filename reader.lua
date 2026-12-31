@@ -85,6 +85,8 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
         preader_manga_contrast_preset = "crisp",
         preader_smart_margin_crop = false,
         preader_spread_indicator = true,
+        preader_auto_webtoon = true,
+        preader_library_open_on_startup = false,
         manga_split_spreads = true,
         manga_spread_mode = "split",
     }
@@ -95,19 +97,34 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
     end
     G_reader_settings:saveSetting("preader_defaults_applied", true)
     G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
-elseif G_reader_settings:hasNot("preader_v2_defaults_applied") then
-    local preader_v2_defaults = {
-        preader_manga_contrast_preset = "crisp",
-        preader_smart_margin_crop = false,
-        preader_spread_indicator = true,
-        manga_spread_mode = "split",
-    }
-    for k, v in pairs(preader_v2_defaults) do
-        if G_reader_settings:hasNot(k) then
-            G_reader_settings:saveSetting(k, v)
+    G_reader_settings:saveSetting("preader_v3_defaults_applied", true)
+else
+    if G_reader_settings:hasNot("preader_v2_defaults_applied") then
+        local preader_v2_defaults = {
+            preader_manga_contrast_preset = "crisp",
+            preader_smart_margin_crop = false,
+            preader_spread_indicator = true,
+            manga_spread_mode = "split",
+        }
+        for k, v in pairs(preader_v2_defaults) do
+            if G_reader_settings:hasNot(k) then
+                G_reader_settings:saveSetting(k, v)
+            end
         end
+        G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
     end
-    G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
+    if G_reader_settings:hasNot("preader_v3_defaults_applied") then
+        local preader_v3_defaults = {
+            preader_auto_webtoon = true,
+            preader_library_open_on_startup = false,
+        }
+        for k, v in pairs(preader_v3_defaults) do
+            if G_reader_settings:hasNot(k) then
+                G_reader_settings:saveSetting(k, v)
+            end
+        end
+        G_reader_settings:saveSetting("preader_v3_defaults_applied", true)
+    end
 end
 
 local device_id = G_reader_settings:readSetting("device_id")
@@ -368,6 +385,8 @@ else
             FileManager.instance.collections:onShowColl()
         elseif start_with == "folder_shortcuts" then
             FileManager.instance.folder_shortcuts:onShowFolderShortcutsDialog()
+        elseif start_with == "library" and FileManager.instance.library then
+            FileManager.instance.library:onOpenVisualLibrary()
         end
         exit_code = UIManager:run()
     end

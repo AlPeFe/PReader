@@ -50,6 +50,7 @@ class MockKomgaState:
 
     def reset(self):
         self.file_request_counts = {}
+        self.page_requests = []
         self.last_headers = {}
         self.required_cf_id = None
         self.required_cf_secret = None
@@ -155,6 +156,17 @@ class MockKomgaState:
                 "ordered": True,
                 "seriesIds": ["ser-berserk", "ser-akira"],
                 "lastModified": "2026-01-14T10:00:00Z",
+            }
+        }
+
+        self.readlists = {
+            "rl-classics": {
+                "id": "rl-classics",
+                "name": "Dark Sci-Fi Classics",
+                "summary": "Curated cross-series reading order",
+                "ordered": True,
+                "bookIds": ["b-ber-1", "b-aki-1", "b-ber-2", "b-aki-2"],
+                "lastModified": "2026-01-16T10:00:00Z",
             }
         }
 
@@ -353,6 +365,7 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         if path == "/__mock/stats":
             self._send_json(200, {
                 "file_request_counts": STATE.file_request_counts,
+                "page_requests": STATE.page_requests,
                 "last_headers": STATE.last_headers,
             })
             return
@@ -419,6 +432,30 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
                 return
 
+        if path == "/api/v1/readlists":
+            items = list(STATE.readlists.values())
+            self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+            return
+
+        if path.startswith("/api/v1/readlists/"):
+            rest = path[len("/api/v1/readlists/"):]
+            parts = rest.split("/")
+            rid = urllib.parse.unquote(parts[0])
+            rl = STATE.readlists.get(rid)
+            if not rl:
+                self._send_json(404, {"error": "Read list not found"})
+                return
+            if len(parts) == 1:
+                self._send_json(200, rl)
+                return
+            if parts[1] == "books":
+                items = [STATE.books[bid] for bid in rl["bookIds"] if bid in STATE.books]
+                self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
+                return
+            if parts[1] == "thumbnail":
+                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                return
+
         if path == "/api/v1/books/ondeck":
             items = [STATE.books["b-ber-3"]]
             self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
@@ -473,10 +510,18 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
             if parts[1] == "pages":
                 if len(parts) == 2:
                     self._send_json(200, [
-                        {"number": 1, "fileName": "001.jpg", "mediaType": "image/jpeg", "width": 800, "height": 1200}
+                        {"number": 1, "fileName": "001.jpg", "mediaType": "image/jpeg", "width": 1072, "height": 1448},
+                        {"number": 2, "fileName": "002.avif", "mediaType": "image/avif", "width": 1072, "height": 1448},
+                        {"number": 3, "fileName": "003.webp", "mediaType": "image/webp", "width": 1072, "height": 1448},
+                        {"number": 4, "fileName": "004.jpg", "mediaType": "image/jpeg", "width": 1072, "height": 1448},
+                        {"number": 5, "fileName": "005.png", "mediaType": "image/png", "width": 1072, "height": 1448},
                     ])
                     return
-                self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
+                pnum = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
+                convert_param = qs.get("convert", [None])[0]
+                STATE.page_requests.append({"bookId": bid, "page": pnum, "convert": convert_param})
+                ct = "image/png" if convert_param == "png" else "image/jpeg"
+                self._send_bytes(200, ct, MINIMAL_JPEG)
                 return
 
         self._send_json(404, {"error": f"Unknown GET path: {path}"})

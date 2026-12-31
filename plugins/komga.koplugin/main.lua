@@ -11,19 +11,22 @@ local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local logger = require("logger")
-local _ = require("gettext")
 local T = require("ffi/util").template
 
+local L10n = require("common/l10n")
+local _ = L10n.t
 local Settings = require("common/settings")
 local KomgaClient = require("api/komga_client")
 local CacheStore = require("storage/cache_store")
 local CoverCache = require("storage/cover_cache")
 local SyncEngine = require("domain/sync_engine")
 local DownloadQueue = require("domain/download_queue")
+local PageStreamer = require("domain/page_streamer")
 local ReaderBridge = require("domain/reader_bridge")
 local Browser = require("ui/browser")
 local QueueDialog = require("ui/queue_dialog")
 local SettingsMenu = require("ui/settings_menu")
+local StreamReader = require("ui/stream_reader")
 
 local KomgaPlugin = WidgetContainer:extend{
     name = "komga",
@@ -73,6 +76,13 @@ function KomgaPlugin:init()
         sync_engine = self.sync_engine,
     }
     self.queue:setReaderBridge(self.reader_bridge)
+    self.page_streamer = PageStreamer.new{
+        cache = self.cache,
+        sync_engine = self.sync_engine,
+        settings = self.settings,
+        max_mb = self.settings:get("stream_cache_max_mb", 32),
+        max_pages = self.settings:get("stream_cache_max_pages", 40),
+    }
 
     self:rebuildClient()
 
@@ -106,6 +116,9 @@ function KomgaPlugin:rebuildClient()
     self.sync_engine:setClient(self.client)
     self.queue:setClient(self.client)
     self.reader_bridge:setClient(self.client)
+    if self.page_streamer then
+        self.page_streamer:setClient(self.client)
+    end
 end
 
 function KomgaPlugin:registerDispatcherActions()
@@ -175,6 +188,10 @@ function KomgaPlugin:openBookFile(filepath)
     if ReaderUI and ReaderUI.showReader then
         ReaderUI:showReader(filepath)
     end
+end
+
+function KomgaPlugin:openStreamReader(book, opts)
+    StreamReader.open(self, book, opts)
 end
 
 -- Run pending queue items interactively inside Trapper (cancellable on tap, standby prevented!).

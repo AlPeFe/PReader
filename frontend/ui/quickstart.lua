@@ -5,6 +5,7 @@ local Device = require("device")
 local FileConverter = require("apps/filemanager/filemanagerconverter")
 local DocSettings = require("docsettings")
 local Language = require("ui/language")
+local PReaderI18n = require("ui/preader_i18n")
 local Version = require("version")
 local FFIUtil = require("ffi/util")
 local T = FFIUtil.template
@@ -49,14 +50,65 @@ div.table > div > *:nth-child(3) { white-space: nowrap; }
 ]]
 
 local quickstart_guide = {}
-if Device:hasScreenKB() or Device:hasSymKey() then
+if PReaderI18n.isSpanish(language) then
+    table.insert(quickstart_guide, [[
+<div class="logo">![PReader](resources/koreader.svg)</div>
+
+# Guía rápida de PReader v3.0 (Kobo Clara Colour)
+
+* [Biblioteca Visual y Manga](#preader)
+* [Interfaz táctil](#ui)
+* [Komga: Streaming y Descarga Masiva](#komga)
+* [Motor Kaleido 3 y Modo Webtoon](#kaleido)
+* [Más información](#more)
+
+---
+**PReader v3.0** es una edición de KOReader diseñada específicamente para **Kobo Clara Colour** (Kaleido 3 / MT8113T / 512 MB RAM) con Biblioteca Visual de portadas, agrupación inteligente de manga, cliente Komga con streaming y listas de lectura, motor híbrido 300 PPI B&N / 150 PPI Color y modo Webtoon. Código fuente: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+
+## Biblioteca Visual y Manga <a id="preader"></a>
+
+- Abre **MENÚ SUPERIOR ➔ Biblioteca Visual** (disponible en el menú principal y en Herramientas) para explorar tus libros y mangas por portadas en cuadrícula 3×3 a color.
+- Añade tus carpetas locales (por ejemplo `/mnt/onboard/Libros`, `/mnt/onboard/Manga` o `/mnt/onboard/Komga`) en modo **Auto**, **Libros** o **Manga** y pulsa **Re-escanear ahora**.
+- Los archivos sueltos de manga (incluso con nombres mezclados de tomos, capítulos o grupos de scanlation) se agrupan automáticamente en una única **tarjeta de serie** ordenada por volumen y capítulo, con botón de 1 toque **Continuar leyendo**.
+- Filtra al instante por **Todo**, **Libros**, **Manga**, **Leyendo**, **No leídos** o **Terminados**.
+
+## Interfaz táctil <a id="ui"></a>
+
+<div class="img-block">![Zonas táctiles](resources/quickstart/touchzones.png)</div>
+
+- Toca o desliza hacia abajo en la zona superior para abrir el **MENÚ SUPERIOR**, o toca la zona inferior para el **MENÚ INFERIOR**.
+- Mantén pulsada cualquier opción para establecerla como **valor predeterminado**.
+- Asigna gestos rápidos (**MENÚ SUPERIOR ➔ Toques y gestos**) para **Abrir Biblioteca Visual**, **Alternar Modo Manga**, **Alternar Modo Webtoon**, **Cambiar contraste LUT** o **Sincronizar suscripciones de Komga**.
+
+## Komga: Streaming y Descarga Masiva <a id="komga"></a>
+
+- Abre **Herramientas ➔ Komga Manga** para acceder al panel principal con **Continuar leyendo** (funciona con o sin conexión), **★ Sincronizar suscripciones** y **📑 Listas de lectura**.
+- Mantén pulsada cualquier serie o lista de lectura para **⚡ Leer en streaming (Sin descargar)**, **Descargar serie completa / no leídos** o **★ Suscribirte**.
+- Cambia entre varios **Perfiles de servidor** (LAN local / HTTPS remoto) con soporte nativo para cabeceras **Cloudflare Zero Trust** (`CF-Access-Client-Id` / `CF-Access-Client-Secret`).
+
+## Motor Kaleido 3 y Modo Webtoon <a id="kaleido"></a>
+
+- Dentro de cualquier manga o cómic, abre **MENÚ SUPERIOR ➔ Modo Manga (Clara Colour)** para activar:
+  - **Modo Manga en 1 toque** (lectura RTL + división automática de dobles páginas con indicador `1/2 ◀` o auto-rotación a horizontal).
+  - **Modo Webtoon (Scroll vertical)** con autodetección automática de tiras verticales y ajuste al ancho sin cortes.
+  - **Contraste tinta LUT Manga** (`Desactivado` / `Sutil` / `Nítido` / `Tinta profunda`) y **Recorte inteligente de márgenes (FFI rápido)**.
+  - **Filtro anti-arcoíris de tramas**, **Realce de saturación en color** (1.28×) y **Refresco inteligente anti-ghosting**.
+
+## Más información <a id="more"></a>
+
+- Repositorio oficial y actualizaciones: [https://github.com/AlPeFe/PReader](https://github.com/AlPeFe/PReader)
+- Documentación de KOReader y comunidad MobileRead: [https://github.com/koreader/koreader](https://github.com/koreader/koreader)
+
+---
+]] .. T([[<div class="generated">Generado por PReader %1.</div>]], rev))
+elseif Device:hasScreenKB() or Device:hasSymKey() then
     -- On Non-Touch kindle, not showing "Frontlight", showing specific section "Shortcuts"
     table.insert(quickstart_guide, _([[
 <div class="logo">![PReader](resources/koreader.svg)</div>
 
 # PReader Quickstart Guide (Kobo Clara Colour Manga Edition)
 
-* [Kobo Clara Colour & Komga Manga](#preader)
+* [Kobo Clara Colour, Visual Library & Komga](#preader)
 * [User interface](#ui)
 * [User interface tips](#uitips)
 * [Accessing files](#afiles)
@@ -67,7 +119,7 @@ if Device:hasScreenKB() or Device:hasSymKey() then
 * [More info](#more)
 
 ---
-PReader v2.0 is a Kobo Clara Colour manga-focused fork of KOReader with Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, portrait spread splitting / landscape auto-rotate, and a built-in Komga manga client with series subscriptions, offline Continue Reading, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+PReader v3.0 is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) --insert toc
 else
@@ -76,7 +128,7 @@ else
 
 # PReader Quickstart Guide (Kobo Clara Colour Manga Edition)
 
-* [Kobo Clara Colour & Komga Manga](#preader)
+* [Kobo Clara Colour, Visual Library & Komga](#preader)
 * [User interface](#ui)
 * [User interface tips](#uitips)
 * [Accessing files](#afiles)
@@ -87,16 +139,18 @@ else
 * [More info](#more)
 
 ---
-PReader v2.0 is a Kobo Clara Colour manga-focused fork of KOReader with Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, portrait spread splitting / landscape auto-rotate, and a built-in Komga manga client with series subscriptions, offline Continue Reading, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+PReader v3.0 is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) -- insert toc
 end
 
-table.insert(quickstart_guide, _([[## Kobo Clara Colour & Komga Manga <a id="preader"></a>
+if not PReaderI18n.isSpanish(language) then
+table.insert(quickstart_guide, _([[## Kobo Clara Colour, Visual Library & Komga <a id="preader"></a>
 
-- **Kaleido 3 Manga Engine**: Open **TOP MENU ➔ Manga Mode (Clara Colour)** while reading CBZ/CBR/PDF manga to toggle RTL Manga Mode, **Black/White LUT Contrast** (`Off` / `Subtle` / `Crisp` / `Deep Ink`), **Fast FFI Smart Margin Auto-Crop**, **Anti-Rainbow Screentone Filter**, **Wide Spread Mode** (`Split in Portrait` with corner half indicator or `Auto-rotate to Landscape`), and **Color Saturation Boost**.
-- **Komga Manga Client**: Open **Tools ➔ Komga Manga** (or **Search ➔ Komga Manga**) to resume via the **Continue Reading** hero (works online & offline), long-press any series to **Download** or **★ Subscribe**, tap **★ Sync Subscriptions** to pull all new unread chapters across subscribed series with live MB/s speed & ETA, and switch **Multi-Server Profiles** (with optional **Cloudflare Zero Trust** headers).
-- **Quick Gestures**: Bind **Toggle Manga Mode**, **Cycle Manga Contrast**, **Toggle Smart Margin Auto-Crop**, **Toggle Wide Spread Mode**, or **Komga Sync Subscriptions** to any gesture via **TOP MENU ➔ Taps and gestures**.
+- **Visual Cover Library (Biblioteca Visual)**: Open **TOP MENU ➔ Biblioteca Visual** (in Main or Tools) to browse local Books & Manga in a 3×3 color cover grid. Add multiple folders (`Auto` / `Books` / `Manga`) — messy manga chapter/volume filenames automatically merge into single sorted **Series Cards** with 1-tap **Continue Reading**.
+- **Kaleido 3 Manga & Webtoon Engine**: Open **TOP MENU ➔ Manga Mode (Clara Colour)** while reading to toggle RTL Manga Mode, **Webtoon Mode (Vertical Scroll)** (with automatic webtoon detection), **Black/White LUT Contrast** (`Off` / `Subtle` / `Crisp` / `Deep Ink`), **Fast FFI Smart Margin Auto-Crop**, **Anti-Rainbow Screentone Filter**, **Wide Spread Mode** (`Split in Portrait` with corner half indicator or `Auto-rotate to Landscape`), and **Color Saturation Boost**.
+- **Komga Manga Client**: Open **Tools ➔ Komga Manga** to resume via the **Continue Reading** hero (online & offline), browse **📑 Read Lists**, long-press any series/chapter/read list to **⚡ Stream Now (No Download)**, **Download**, or **★ Subscribe**, tap **★ Sync Subscriptions** with live MB/s speed & ETA, and switch **Server Profiles** (with optional **Cloudflare Zero Trust** headers).
+- **Quick Gestures**: Bind **Open Visual Library**, **Toggle Manga Mode**, **Toggle Webtoon Mode**, **Cycle Manga Contrast**, **Toggle Smart Margin Auto-Crop**, or **Komga Sync Subscriptions** to any gesture via **TOP MENU ➔ Taps and gestures**.
 ]])
 )
 
@@ -402,6 +456,7 @@ Upstream KOReader documentation & MobileRead forums
 ]]),
     rev)
 ) -- insert more information
+end -- not PReaderI18n.isSpanish(language)
 
 quickstart_guide = table.concat(quickstart_guide, "\n")
 

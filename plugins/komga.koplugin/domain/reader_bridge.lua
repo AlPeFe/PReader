@@ -5,6 +5,8 @@
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
 local KomgaParse = require("api/komga_parse")
+local L10n = require("common/l10n")
+local _ = L10n.t
 
 local ReaderBridge = {}
 ReaderBridge.__index = ReaderBridge
@@ -322,15 +324,15 @@ function ReaderBridge.formatContinueReadingHero(cand)
     local ch = (b.number and b.number ~= "") and ("#" .. tostring(b.number)) or (b.title or "")
     local label_prefix
     if cand.mode == "resume" then
-        label_prefix = "Continue Reading"
+        label_prefix = _("Continue Reading")
     elseif cand.mode == "next_chapter" then
-        label_prefix = "Up Next"
+        label_prefix = _("Up Next")
     elseif cand.mode == "download_next" then
-        label_prefix = "Download & Next"
+        label_prefix = _("Download & Next")
     elseif cand.mode == "download_resume" then
-        label_prefix = "Download & Resume"
+        label_prefix = _("Download & Resume")
     else
-        label_prefix = "Start Reading"
+        label_prefix = _("Start Reading")
     end
 
     local badge
@@ -341,9 +343,9 @@ function ReaderBridge.formatContinueReadingHero(cand)
             badge = string.format("p.%d", b.page)
         end
     elseif cand.is_downloaded then
-        badge = "Offline Ready"
+        badge = _("Offline Ready")
     else
-        badge = "Online"
+        badge = _("Online")
     end
 
     return {

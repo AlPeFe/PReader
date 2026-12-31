@@ -437,5 +437,55 @@ subprocess.check_call(["sh", "-c", script])
     assert(cleaned:find("frontend/ui/kaleido_manga.lua:42: ok", 1, true), "normal log line was corrupted: " .. cleaned)
 end)
 
+-- 6. Test PReader native Spanish (es) localization overlay & gettext hook
+local PReaderI18n = require("ui/preader_i18n")
+
+test("preader_i18n translates core, ReaderManga/Webtoon, Komga, and Biblioteca Visual strings in Spanish", function()
+    assert(PReaderI18n.isSpanish("es") == true, "es should match Spanish")
+    assert(PReaderI18n.isSpanish("es_ES") == true, "es_ES should match Spanish")
+    assert(PReaderI18n.isSpanish("es-MX") == true, "es-MX should match Spanish")
+    assert(PReaderI18n.isSpanish("en_US") == false, "en_US must not match Spanish")
+    assert(PReaderI18n.isSpanish("fr") == false, "fr must not match Spanish")
+
+    assert(PReaderI18n.translate("Exit PReader?", "es") == "¿Salir de PReader?")
+    assert(PReaderI18n.translate("Restart PReader", "es_ES") == "Reiniciar PReader")
+    assert(PReaderI18n.translate("Manga Mode (Clara Colour)", "es") == "Modo Manga (Clara Colour)")
+    assert(PReaderI18n.translate("Webtoon Mode (Vertical Scroll)", "es") == "Modo Webtoon (Scroll vertical)")
+    assert(PReaderI18n.translate("Webtoon Mode auto-enabled (Vertical Scroll).", "es") == "Modo Webtoon activado automáticamente (Scroll vertical).")
+    assert(PReaderI18n.translate("Smart Margin Auto-Crop (Fast FFI)", "es") == "Recorte inteligente de márgenes (FFI rápido)")
+    assert(PReaderI18n.translate("Manga Contrast LUT: %1", "es") == "Contraste tinta LUT Manga: %1")
+    assert(PReaderI18n.translate("Stream Now (No Download)", "es") == "Leer en streaming (Sin descargar)")
+    assert(PReaderI18n.translate("Read Lists", "es") == "Listas de lectura")
+    assert(PReaderI18n.translate("Visual Library", "es") == "Biblioteca Visual")
+    assert(PReaderI18n.translate("Continue reading (%1)", "es") == "Continuar leyendo (%1)")
+end)
+
+test("preader_i18n passes through English and non-Spanish locales untouched", function()
+    assert(PReaderI18n.getLanguageTable("en_US") == nil, "en_US should have no overlay table")
+    assert(PReaderI18n.getLanguageTable("fr_FR") == nil, "fr_FR should have no overlay table")
+    assert(PReaderI18n.translate("Exit PReader?", "en_US") == "Exit PReader?")
+    assert(PReaderI18n.translate("Webtoon Mode (Vertical Scroll)", "fr") == "Webtoon Mode (Vertical Scroll)")
+    assert(PReaderI18n.translate("Untranslated Custom String 123", "es") == "Untranslated Custom String 123")
+end)
+
+test("gettext.lua hooks preader_i18n fallback for es without breaking upstream .mo priority", function()
+    package.loaded["ffi/posix_h"] = true
+    local GetText = require("gettext")
+    local orig_loadMO = GetText.loadMO
+    -- Simulate missing .mo file on dev host: Spanish overlay must still activate
+    GetText.loadMO = function() return false end
+    local ok_es = GetText.changeLang("es_ES")
+    assert(ok_es == true, "changeLang('es_ES') should succeed via preader_i18n overlay")
+    assert(GetText("Exit PReader?") == "¿Salir de PReader?", "gettext must return Spanish overlay string")
+    assert(GetText("Webtoon Mode (Vertical Scroll)") == "Modo Webtoon (Scroll vertical)")
+    -- Upstream .mo translation must take precedence over overlay if present
+    GetText.translation["Exit PReader?"] = "UPSTREAM_MO_WIN"
+    assert(GetText("Exit PReader?") == "UPSTREAM_MO_WIN", "upstream .mo entry must retain precedence")
+    -- Switching back to C / en_US clears overlay and passes English through
+    GetText.changeLang("en_US")
+    assert(GetText("Exit PReader?") == "Exit PReader?", "en_US must pass English through")
+    GetText.loadMO = orig_loadMO
+end)
+
 print(string.format("\nCore Security Tests: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

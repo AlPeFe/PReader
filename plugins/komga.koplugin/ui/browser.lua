@@ -16,12 +16,14 @@ local NetworkMgr = require("ui/network/manager")
 local TextViewer = require("ui/widget/textviewer")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
-local _ = require("gettext")
 local T = require("ffi/util").template
 
+local L10n = require("common/l10n")
+local _ = L10n.t
 local KomgaGridMenu = require("ui/grid_menu")
 local KomgaListMenu = require("ui/list_menu")
 local ChapterPicker = require("ui/chapter_picker")
+local KomgaParse = require("api/komga_parse")
 local ReaderBridge = require("domain/reader_bridge")
 local Selection = require("domain/selection")
 
@@ -273,6 +275,43 @@ function Browser.showSeriesActionMenu(plugin, series, opts)
     }}
 
     if not offline_only and plugin.client then
+        rows[#rows + 1] = {{
+            text = _("⚡ Stream Now (No Download)"),
+            callback = function()
+                UIManager:close(dlg)
+                Trapper:wrap(function()
+                    Trapper:info(T(_("Loading chapters for %1…"), series.title or series.id))
+                    local page, err = plugin.client:getBooksForSeries(series.id)
+                    Trapper:clear()
+                    if not page or not page.items or #page.items == 0 then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Error: %1"), tostring(err or _("No chapters match the current filter."))),
+                            timeout = 3,
+                        })
+                        return
+                    end
+                    local books = KomgaParse.applySeriesContext(page.items, series)
+                    plugin.cache:recordSeries(series)
+                    plugin.cache:recordBooks(books, true)
+                    plugin.cache:flush()
+                    -- Pick first in-progress or first unread chapter (fallback: first chapter)
+                    local target = books[1]
+                    for _, b in ipairs(books) do
+                        if b.inProgress then target = b; break end
+                    end
+                    if target == books[1] and target.completed then
+                        for _, b in ipairs(books) do
+                            if not b.completed then target = b; break end
+                        end
+                    end
+                    plugin:openStreamReader(target, {
+                        series = series,
+                        all_books = books,
+                        on_close = on_changed,
+                    })
+                end)
+            end,
+        }}
         rows[#rows + 1] = {{
             text = T(_("⬇ Download Entire Series (all %1 chapters)"), series.booksCount or "?"),
             callback = function()
@@ -813,6 +852,126 @@ local function showCollections(plugin)
     end)
 end
 
+-- Show Komga Read Lists (Listas de lectura) with cover thumbnails, list-order browsing,
+-- and long-press bulk download (All / Unread) via DownloadQueue:enqueueReadList!
+local function showReadLists(plugin)
+    if not plugin.client then
+        UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
+        return
+    end
+    Trapper:wrap(function()
+        Trapper:info(_("Loading read lists…"))
+        local page, err = plugin.client:getReadLists()
+        Trapper:clear()
+        if not page then
+            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+            return
+        end
+        prefetchCovers(plugin, "readlist", page.items, 9)
+
+        local entries = {}
+        for _, rl in ipairs(page.items) do
+            local readlist = rl
+            local function openReadListBooks()
+                Trapper:wrap(function()
+                    Trapper:info(T(_("Loading read list %1…"), readlist.name))
+                    local b_page, berr = plugin.client:getBooksForReadList(readlist.id)
+                    Trapper:clear()
+                    if not b_page then
+                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(berr)), timeout = 3 })
+                        return
+                    end
+                    plugin.cache:recordBooks(b_page.items, false)
+                    plugin.cache:flush()
+                    prefetchCovers(plugin, "book", b_page.items, 9)
+                    ChapterPicker.show(plugin, {
+                        title = readlist.name,
+                        books = b_page.items,
+                        preserve_order = true,
+                    })
+                end)
+            end
+
+            local function downloadReadList(mode)
+                local space_ok, _avail_mb, space_err = plugin.queue:checkStorageSpace()
+                if not space_ok then
+                    UIManager:show(InfoMessage:new{
+                        text = T(_("Download blocked by storage guardrail:\n%1"), tostring(space_err)),
+                        timeout = 5,
+                    })
+                    return
+                end
+                Trapper:wrap(function()
+                    Trapper:info(T(_("Loading read list %1…"), readlist.name))
+                    local res, rerr = plugin.queue:enqueueReadList(readlist, mode)
+                    Trapper:clear()
+                    if not res then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Failed to enqueue read list: %1"), tostring(rerr)),
+                            timeout = 4,
+                        })
+                        return
+                    end
+                    if res.added == 0 then
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Read List '%1': all %2 matching chapter(s) already downloaded or queued."),
+                                readlist.name, res.selected_books),
+                            timeout = 3,
+                        })
+                        return
+                    end
+                    UIManager:show(InfoMessage:new{
+                        text = T(_("Queued %1 chapter(s) from Read List '%2' (%3 skipped). Starting download…"),
+                            res.added, readlist.name, res.skipped),
+                        timeout = 2,
+                    })
+                    plugin:startQueueRunner(nil, { skip_space_check = true })
+                end)
+            end
+
+            entries[#entries + 1] = {
+                text = readlist.name,
+                subtitle = T(_("%1 books"), readlist.booksCount or 0),
+                cover_type = "readlist",
+                cover_id = readlist.id,
+                readlist = readlist,
+                callback = openReadListBooks,
+                hold_callback = function()
+                    local dlg
+                    dlg = ButtonDialog:new{
+                        title = readlist.name,
+                        buttons = {
+                            {{ text = _("⬇ Download Entire Read List (All)"), callback = function() UIManager:close(dlg); downloadReadList("all") end }},
+                            {{ text = _("⬇ Download Read List Unread"), callback = function() UIManager:close(dlg); downloadReadList("unread") end }},
+                            {{ text = _("Open Read List"), callback = function() UIManager:close(dlg); openReadListBooks() end }},
+                            {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
+                        },
+                    }
+                    UIManager:show(dlg)
+                end,
+            }
+        end
+        if #entries == 0 then
+            entries[1] = { text = _("No read lists found.") }
+        end
+
+        local use_grid = plugin.settings:get("view_mode", "grid") == "grid"
+        local MenuClass = use_grid and KomgaGridMenu or KomgaListMenu
+        UIManager:show(MenuClass:new{
+            title = _("Read Lists (hold to download all)"),
+            item_table = entries,
+            is_borderless = true,
+            is_popout = false,
+            width = Screen:getWidth(),
+            height = Screen:getHeight(),
+            columns = plugin.settings:get("grid_columns", 3),
+            grid_rows = plugin.settings:get("grid_rows", 3),
+            list_rows = plugin.settings:get("list_rows", 6),
+            cover_cache = plugin.cover_cache,
+        })
+    end)
+end
+
 -- Show a mixed-series books list (Keep Reading, On Deck, One-Shots, Latest Chapters)
 local function showBooksFeed(plugin, title, fetch_fn)
     if not plugin.client then
@@ -972,6 +1131,10 @@ function Browser.showHub(plugin)
         {
             text = "⭐ " .. _("Collections"),
             callback = function() showCollections(plugin) end,
+        },
+        {
+            text = "📑 " .. _("Read Lists"),
+            callback = function() showReadLists(plugin) end,
         },
         {
             text = "⚡ " .. _("One-Shots"),

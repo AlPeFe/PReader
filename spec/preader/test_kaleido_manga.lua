@@ -1076,7 +1076,266 @@ run_test("formatSpreadIndicator & ReaderPaging:getSpreadIndicatorText + auto-rot
 end)
 
 --------------------------------------------------------------------------------
--- 10. LuaJIT syntax & bytecode (`luajit -bl`) check on all owned Lua files
+-- 10. Webtoon / Vertical Strip Mode detection & Manga <-> Webtoon state machine
+--------------------------------------------------------------------------------
+run_test("isWebtoonPage & shouldAutoEnableWebtoon: tall strips vs normal manga pages", function()
+    -- isWebtoonPage checks
+    assert_eq(KaleidoManga.isWebtoonPage(800, 2000), true,  "800x2000 strip (2.5x) is webtoon")
+    assert_eq(KaleidoManga.isWebtoonPage(800, 1680), true,  "800x1680 boundary (2.1x) is webtoon")
+    assert_eq(KaleidoManga.isWebtoonPage(800, 1679), false, "800x1679 just below 2.1x is not webtoon")
+    assert_eq(KaleidoManga.isWebtoonPage(1000, 1448), false, "Standard portrait manga page is not webtoon")
+    assert_eq(KaleidoManga.isWebtoonPage(2000, 1400), false, "Landscape double spread is not webtoon")
+    assert_eq(KaleidoManga.isWebtoonPage(800, 2000, 3.0), false, "Custom threshold 3.0 rejects 2.5x")
+    assert_eq(KaleidoManga.isWebtoonPage(800, 2400, 3.0), true,  "Custom threshold 3.0 accepts 3.0x")
+    assert_eq(KaleidoManga.isWebtoonPage(0, 2000), false, "Zero width safe guard")
+    assert_eq(KaleidoManga.isWebtoonPage(nil, 2000), false, "Nil width safe guard")
+
+    -- shouldAutoEnableWebtoon checks
+    local ok1, st1 = KaleidoManga.shouldAutoEnableWebtoon({ { w = 800, h = 6400 } })
+    assert_eq(ok1, true, "Single long strip enables webtoon")
+    assert_eq(st1.valid_pages, 1, "Single strip valid_pages=1")
+    assert_eq(st1.webtoon_pages, 1, "Single strip webtoon_pages=1")
+
+    -- Chapter with 1 normal cover + 7 tall strips -> 7/8 = 0.875 >= 0.6 -> true
+    local webtoon_ch = { { w = 800, h = 1150 } }
+    for _ = 1, 7 do table.insert(webtoon_ch, { w = 800, h = 3800 }) end
+    local ok2, st2 = KaleidoManga.shouldAutoEnableWebtoon(webtoon_ch)
+    assert_eq(ok2, true, "Cover + 7 tall strips enables webtoon")
+    assert_eq(st2.webtoon_pages, 7, "7 webtoon pages counted")
+
+    -- Standard manga with 19 normal pages + 1 tall 4-koma bonus -> 1/20 = 0.05 < 0.6 -> false
+    local manga_vol = { { w = 700, h = 1900 } }
+    for _ = 1, 19 do table.insert(manga_vol, { w = 1000, h = 1448 }) end
+    local ok3, st3 = KaleidoManga.shouldAutoEnableWebtoon(manga_vol)
+    assert_eq(ok3, false, "Standard manga volume does not trigger webtoon")
+    assert_eq(st3.valid_pages, 20, "All 20 pages counted")
+
+    -- Empty / nil / invalid dims -> false
+    local ok4 = KaleidoManga.shouldAutoEnableWebtoon({})
+    assert_eq(ok4, false, "Empty list returns false")
+    local ok5 = KaleidoManga.shouldAutoEnableWebtoon(nil)
+    assert_eq(ok5, false, "Nil list returns false")
+    local ok6 = KaleidoManga.shouldAutoEnableWebtoon({ { w = 0, h = 3000 } })
+    assert_eq(ok6, false, "Zero-width dim ignored")
+end)
+
+run_test("ReaderManga: Webtoon <-> Manga Mode toggle/restore & onReaderReady auto-detection", function()
+    local saved_settings = _G.G_reader_settings
+    local stub_mods = {
+        "device", "dispatcher", "ui/event", "ui/widget/container/inputcontainer",
+        "ui/widget/notification", "ui/uimanager", "gettext", "ffi/util",
+        "apps/reader/modules/readermanga",
+    }
+    local saved_mods = {}
+    for _, m in ipairs(stub_mods) do saved_mods[m] = package.loaded[m] end
+
+    local global_store = { preader_auto_webtoon = true, manga_split_spreads = true }
+    _G.G_reader_settings = {
+        readSetting = function(_, k) return global_store[k] end,
+        saveSetting = function(_, k, v) global_store[k] = v end,
+        isTrue = function(_, k) return global_store[k] == true end,
+        nilOrTrue = function(_, k) return global_store[k] ~= false end,
+    }
+
+    local registered_actions = {}
+    local notifications = {}
+    package.loaded["device"] = {
+        hasColorScreen = function() return true end,
+        hasKaleidoWfm = function() return true end,
+    }
+    package.loaded["dispatcher"] = {
+        registerAction = function(_, id, def) registered_actions[id] = def end,
+    }
+    package.loaded["ui/event"] = {
+        new = function(_, name, ...) return { name = name, args = { ... } } end,
+    }
+    package.loaded["ui/widget/container/inputcontainer"] = {
+        extend = function(_, tbl)
+            local cls = tbl or {}
+            cls.__index = cls
+            function cls:new(o)
+                o = setmetatable(o or {}, cls)
+                if o.init then o:init() end
+                return o
+            end
+            return cls
+        end,
+    }
+    package.loaded["ui/widget/notification"] = {
+        notify = function(_, msg) table.insert(notifications, msg) end,
+    }
+    package.loaded["ui/uimanager"] = { setDirty = function() end }
+    package.loaded["gettext"] = function(s) return s end
+    package.loaded["ffi/util"] = {
+        template = function(fmt, a) return tostring(fmt):gsub("%%1", tostring(a)) end,
+    }
+    package.loaded["apps/reader/modules/readermanga"] = nil
+
+    local ok, err = pcall(function()
+        local ReaderManga = require("apps/reader/modules/readermanga")
+
+        local function makeDocConfig(initial)
+            local s = {}
+            for k, v in pairs(initial or {}) do s[k] = v end
+            return {
+                store = s,
+                has = function(_, k) return s[k] ~= nil end,
+                isTrue = function(_, k) return s[k] == true end,
+                readSetting = function(_, k) return s[k] end,
+                saveSetting = function(_, k, v) s[k] = v end,
+                delSetting = function(_, k) s[k] = nil end,
+            }
+        end
+
+        local function makeHarness(page_dims, doc_cfg)
+            local event_order = {}
+            local view = {
+                page_scroll = false,
+                zoom_mode = "page",
+                page_gap = { height = 8 },
+                state = { drawn = true },
+                dialog = {},
+            }
+            local paging = {
+                manga_split_spreads = false,
+                manga_spread_mode = "split",
+                setMangaSplitSpreads = function(self_p, v)
+                    self_p.manga_split_spreads = v and true or false
+                end,
+            }
+            local zooming = {
+                zoom_mode = "page",
+                setZoomMode = function(self_z, mode)
+                    self_z.zoom_mode = mode
+                    view.zoom_mode = mode
+                    table.insert(event_order, "zoom:" .. mode)
+                end,
+            }
+            local doc = {
+                info = { has_pages = true, number_of_pages = #page_dims },
+                configurable = { zoom_direction = 7, writing_direction = 0, page_scroll = 0, trim_page = 3 },
+                getNativePageDimensions = function(_, p) return page_dims[p] end,
+            }
+            local ui = {
+                paging = paging,
+                zooming = zooming,
+                doc_settings = doc_cfg,
+                handleEvent = function(_, ev)
+                    if ev.name == "SetScrollMode" then
+                        view.page_scroll = ev.args[1] and true or false
+                        table.insert(event_order, "scroll:" .. tostring(view.page_scroll))
+                    elseif ev.name == "ToggleReadingOrder" then
+                        view.inverse_reading_order = ev.args[1] and true or false
+                        table.insert(event_order, "rtl:" .. tostring(view.inverse_reading_order))
+                    end
+                end,
+            }
+            local rm = ReaderManga:new{
+                ui = ui,
+                view = view,
+                document = doc,
+            }
+            return rm, view, paging, zooming, doc, event_order
+        end
+
+        -- 1. Dispatcher action wiring
+        local normal_dims = { { w = 1000, h = 1448 }, { w = 1000, h = 1448 } }
+        local cfg1 = makeDocConfig({})
+        local rm, view, paging, zooming, doc, order = makeHarness(normal_dims, cfg1)
+        assert_true(registered_actions.preader_toggle_webtoon_mode ~= nil, "Dispatcher preader_toggle_webtoon_mode registered")
+        assert_eq(registered_actions.preader_toggle_webtoon_mode.event, "ToggleWebtoonMode", "Dispatcher event is ToggleWebtoonMode")
+
+        -- 2. Start in Manga Mode -> toggle Webtoon Mode ON -> toggle Webtoon Mode OFF restores Manga Mode!
+        rm:setMangaMode(true)
+        assert_eq(rm.manga_mode, true, "Manga mode enabled")
+        assert_eq(paging.manga_split_spreads, true, "Spread split enabled in manga mode")
+        assert_eq(view.page_scroll, false, "Scroll disabled in manga mode")
+        assert_eq(zooming.zoom_mode, "page", "Fit-page in manga mode")
+
+        for i = #order, 1, -1 do order[i] = nil end
+        rm:onToggleWebtoonMode()
+        assert_eq(rm.webtoon_mode, true, "Webtoon mode ON")
+        assert_eq(rm.manga_mode, false, "Manga mode suspended while webtoon active")
+        assert_eq(zooming.zoom_mode, "pagewidth", "Webtoon uses fit-width")
+        assert_eq(view.page_scroll, true, "Webtoon enables continuous scroll")
+        assert_eq(doc.configurable.page_scroll, 1, "doc.configurable.page_scroll = 1")
+        assert_eq(doc.configurable.trim_page, 3, "doc.configurable.trim_page = 3")
+        assert_eq(paging.manga_split_spreads, false, "Spread split disabled during webtoon")
+        assert_eq(view.page_gap.height, 0, "Seamless 0px page gap in webtoon mode")
+        -- Verify fit-width applied BEFORE scroll mode (prevents KOReader warning popup)
+        local zi, si
+        for i, ev in ipairs(order) do
+            if ev == "zoom:pagewidth" then zi = i end
+            if ev == "scroll:true" then si = i end
+        end
+        assert_true(zi and si and zi < si, "setZoomMode('pagewidth') must run before SetScrollMode(true)")
+
+        -- Exit Webtoon Mode -> cleanly restores prior Manga Mode, spread split, zoom, scroll, and gap!
+        rm:onToggleWebtoonMode()
+        assert_eq(rm.webtoon_mode, false, "Webtoon mode OFF")
+        assert_eq(rm.manga_mode, true, "Prior Manga mode restored")
+        assert_eq(paging.manga_split_spreads, true, "Prior spread split restored")
+        assert_eq(zooming.zoom_mode, "page", "Prior zoom_mode restored")
+        assert_eq(view.page_scroll, false, "Prior page_scroll restored")
+        assert_eq(view.page_gap.height, 8, "Prior page_gap.height restored")
+
+        -- 3. Webtoon ON -> directly enable Manga Mode -> cleanly exits Webtoon & restores page_gap
+        rm:setWebtoonMode(true)
+        assert_eq(rm.webtoon_mode, true, "Webtoon re-enabled")
+        assert_eq(view.page_gap.height, 0, "Gap 0 in webtoon")
+        rm:setMangaMode(true)
+        assert_eq(rm.webtoon_mode, false, "Manga mode exits webtoon mode")
+        assert_eq(rm.manga_mode, true, "Manga mode active")
+        assert_eq(view.page_gap.height, 8, "Gap restored when switching Webtoon -> Manga")
+
+        -- 4. Auto-detect Webtoon in onReaderReady
+        local strip_dims = {
+            { w = 800, h = 1100 }, -- cover
+            { w = 800, h = 4200 },
+            { w = 800, h = 3900 },
+            { w = 800, h = 4500 },
+        }
+        local cfg_wt = makeDocConfig({})
+        local rm2, view2, paging2, zooming2 = makeHarness(strip_dims, cfg_wt)
+        rm2:onReadSettings(cfg_wt)
+        rm2:onReaderReady()
+        assert_eq(rm2.webtoon_mode, true, "Auto-detected webtoon enabled in onReaderReady")
+        assert_eq(zooming2.zoom_mode, "pagewidth", "Auto-detected webtoon uses pagewidth")
+        assert_eq(view2.page_scroll, true, "Auto-detected webtoon enables scroll")
+        assert_eq(paging2.manga_split_spreads, false, "Auto-detected webtoon disables spread split")
+
+        -- User disables Webtoon -> override persisted -> re-opening does NOT re-enable
+        rm2:setWebtoonMode(false)
+        assert_eq(cfg_wt.store.webtoon_mode, false, "User override webtoon_mode=false persisted")
+        local rm3 = makeHarness(strip_dims, cfg_wt)
+        rm3:onReadSettings(cfg_wt)
+        rm3:onReaderReady()
+        assert_eq(rm3.webtoon_mode, false, "Explicit webtoon_mode=false override respected on reopen")
+
+        -- Global preader_auto_webtoon = false prevents auto-detection on fresh doc
+        global_store.preader_auto_webtoon = false
+        local cfg_fresh = makeDocConfig({})
+        local rm4 = makeHarness(strip_dims, cfg_fresh)
+        rm4:onReadSettings(cfg_fresh)
+        rm4:onReaderReady()
+        assert_eq(rm4.webtoon_mode, false, "preader_auto_webtoon=false disables auto-detection")
+        global_store.preader_auto_webtoon = true
+
+        -- Normal manga doc does not trigger auto-webtoon
+        local cfg_norm = makeDocConfig({})
+        local rm5 = makeHarness(normal_dims, cfg_norm)
+        rm5:onReadSettings(cfg_norm)
+        rm5:onReaderReady()
+        assert_eq(rm5.webtoon_mode, false, "Normal manga doc must not trigger auto-webtoon")
+    end)
+
+    _G.G_reader_settings = saved_settings
+    for _, m in ipairs(stub_mods) do package.loaded[m] = saved_mods[m] end
+    if not ok then error(err) end
+end)
+
+--------------------------------------------------------------------------------
+-- 11. LuaJIT syntax & bytecode (`luajit -bl`) check on all owned Lua files
 --------------------------------------------------------------------------------
 local owned_files = {
     "frontend/ui/kaleido_manga.lua",

@@ -31,11 +31,20 @@ require "ffi/posix_h"
 local GetText = {
     context = {},
     translation = {},
+    preader_overlay = nil,
     current_lang = "C",
     dirname = "l10n",
     textdomain = "koreader",
     plural_default = "n != 1",
 }
+
+local function loadPReaderOverlay(lang)
+    local ok, PReaderI18n = pcall(require, "ui/preader_i18n")
+    if ok and type(PReaderI18n) == "table" and type(PReaderI18n.getLanguageTable) == "function" then
+        return PReaderI18n.getLanguageTable(lang)
+    end
+    return nil
+end
 
 local GetText_mt = {
     __index = {}
@@ -64,7 +73,16 @@ Returns a translation.
     local translation = _("A meaningful message.")
 --]]
 function GetText_mt.__call(gettext, msgid)
-    return gettext.translation[msgid] and gettext.translation[msgid][0] or gettext.translation[msgid] or gettext.wrapUntranslated(msgid)
+    local tr = gettext.translation[msgid]
+    if tr then
+        return type(tr) == "table" and tr[0] or tr
+    end
+    local overlay = gettext.preader_overlay
+    if overlay then
+        local ov = overlay[msgid]
+        if ov then return ov end
+    end
+    return gettext.wrapUntranslated(msgid)
 end
 
 --- Converts C logical operators to Lua.
@@ -161,6 +179,7 @@ end
 function GetText_mt.__index.changeLang(new_lang)
     GetText.context = {}
     GetText.translation = {}
+    GetText.preader_overlay = nil
     GetText.current_lang = "C"
 
     -- the "C" locale disables localization altogether
@@ -174,11 +193,17 @@ function GetText_mt.__index.changeLang(new_lang)
     -- strip encoding suffix in locale like "zh_CN.utf8"
     new_lang = new_lang:sub(1, new_lang:find(".%."))
 
+    local overlay = loadPReaderOverlay(new_lang)
     local mo = GetText.dirname .. "/" .. new_lang .. "/" .. GetText.textdomain .. ".mo"
-    if not GetText.loadMO(mo) then
+    local mo_loaded = GetText.loadMO(mo)
+    if not mo_loaded and not overlay then
         return false
     end
 
+    if not mo_loaded then
+        GetText.getPlural = getDefaultPlural
+    end
+    GetText.preader_overlay = overlay
     GetText.current_lang = new_lang
     return true
 end
@@ -481,7 +506,15 @@ See [gettext contexts](https://www.gnu.org/software/gettext/manual/html_node/Con
     local copy_text = C_("Text", "Copy")
 --]]
 function GetText_mt.__index.pgettext(msgctxt, msgid)
-    return GetText.context[msgctxt] and GetText.context[msgctxt][msgid] or GetText.wrapUntranslated(msgid)
+    local ctx_tr = GetText.context[msgctxt] and GetText.context[msgctxt][msgid]
+    if ctx_tr then
+        return ctx_tr
+    end
+    local overlay = GetText.preader_overlay
+    if overlay and overlay[msgid] then
+        return overlay[msgid]
+    end
+    return GetText.wrapUntranslated(msgid)
 end
 
 setmetatable(GetText, GetText_mt)

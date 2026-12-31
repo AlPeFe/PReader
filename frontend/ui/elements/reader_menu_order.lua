@@ -172,6 +172,7 @@ local order = {
         "long_press",
     },
     tools = {
+        "preader_library",
         "komga",
         "----------------------------",
         "read_timer",
@@ -227,6 +228,8 @@ local order = {
     },
     filemanager = {},
     main = {
+        "preader_library",
+        "----------------------------",
         "history",
         "open_previous_document",
         "----------------------------",

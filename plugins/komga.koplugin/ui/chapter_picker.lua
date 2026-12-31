@@ -11,9 +11,10 @@ local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
-local _ = require("gettext")
 local T = require("ffi/util").template
 
+local L10n = require("common/l10n")
+local _ = L10n.t
 local KomgaGridMenu = require("ui/grid_menu")
 local KomgaListMenu = require("ui/list_menu")
 local KomgaParse = require("api/komga_parse")
@@ -70,6 +71,7 @@ function ChapterPicker.show(plugin, opts)
     local base_title = opts.title or (series and series.title) or _("Chapters")
 
     local filter_mode = "all" -- "all" | "unread" | "in_progress" | "downloaded"
+    local preserve_order = opts.preserve_order == true
     local sort_desc = false
     local select_mode = false
     local selected_ids = {}
@@ -95,13 +97,15 @@ function ChapterPicker.show(plugin, opts)
         local dl_bool = {}
         for k in pairs(dl) do dl_bool[k] = true end
         local list = Selection.filterByStatus(all_books, filter_mode, dl_bool)
-        table.sort(list, function(a, b)
-            local sa, sb = tonumber(a.sort) or 0, tonumber(b.sort) or 0
-            if sa ~= sb then
-                return sort_desc and (sa > sb) or (sa < sb)
-            end
-            return tostring(a.id) < tostring(b.id)
-        end)
+        if not preserve_order then
+            table.sort(list, function(a, b)
+                local sa, sb = tonumber(a.sort) or 0, tonumber(b.sort) or 0
+                if sa ~= sb then
+                    return sort_desc and (sa > sb) or (sa < sb)
+                end
+                return tostring(a.id) < tostring(b.id)
+            end)
+        end
         return list, dl
     end
 
@@ -153,6 +157,20 @@ function ChapterPicker.show(plugin, opts)
                 openChapter(book)
             end,
         }}
+
+        if not offline_only and plugin.client then
+            rows[#rows + 1] = {{
+                text = _("⚡ Stream Now (No Download)"),
+                callback = function()
+                    UIManager:close(dlg)
+                    plugin:openStreamReader(book, {
+                        series = series,
+                        all_books = all_books,
+                        on_close = function() if rebuild then rebuild() end end,
+                    })
+                end,
+            }}
+        end
 
         if not lp and not offline_only and plugin.client then
             rows[#rows + 1] = {{
@@ -399,10 +417,16 @@ function ChapterPicker.show(plugin, opts)
             end,
         }}
         rows[#rows + 1] = {{
-            text = sort_desc and _("Sort: Chapter # Asc ↑") or _("Sort: Chapter # Desc ↓"),
+            text = preserve_order and _("Sort: List Order")
+                or (sort_desc and _("Sort: Chapter # Asc ↑") or _("Sort: Chapter # Desc ↓")),
             callback = function()
                 UIManager:close(dlg)
-                sort_desc = not sort_desc
+                if preserve_order then
+                    preserve_order = false
+                    sort_desc = false
+                else
+                    sort_desc = not sort_desc
+                end
                 rebuild()
             end,
         }}

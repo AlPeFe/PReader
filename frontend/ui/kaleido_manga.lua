@@ -47,6 +47,8 @@ local KaleidoManga = {
     DEFAULT_SCREENTONE_RATIO_THRESHOLD = 0.015,
     DEFAULT_SATURATION_BOOST = 1.28,
     DEFAULT_SPREAD_THRESHOLD = 1.15,
+    DEFAULT_WEBTOON_RATIO = 2.1,
+    DEFAULT_WEBTOON_MIN_PAGE_RATIO = 0.6,
     DEFAULT_DARK_EXIT_PREV = 0.42,
     DEFAULT_DARK_EXIT_CURR = 0.28,
 
@@ -788,6 +790,61 @@ function KaleidoManga.isWideSpreadPage(page_w, page_h, threshold)
         return false
     end
     return page_w > page_h * (threshold or KaleidoManga.DEFAULT_SPREAD_THRESHOLD)
+end
+
+--- Pure tall vertical webtoon strip detector (height / width >= ratio_threshold).
+-- @tparam number page_w
+-- @tparam number page_h
+-- @tparam number|nil ratio_threshold aspect ratio threshold (default 2.1)
+-- @treturn boolean
+function KaleidoManga.isWebtoonPage(page_w, page_h, ratio_threshold)
+    if not page_w or not page_h then
+        return false
+    end
+    if page_w <= 0 or page_h <= 0 then
+        return false
+    end
+    return page_h >= page_w * (ratio_threshold or KaleidoManga.DEFAULT_WEBTOON_RATIO)
+end
+
+--- Detect whether a document is predominantly tall vertical webtoon strips.
+-- Accepts an array of { w = number, h = number } page dimension tables.
+-- @tparam table|nil page_dims_list
+-- @tparam table|nil opts { ratio_threshold, min_page_ratio, min_valid_pages }
+-- @treturn boolean should_enable
+-- @treturn table stats { valid_pages, webtoon_pages, ratio }
+function KaleidoManga.shouldAutoEnableWebtoon(page_dims_list, opts)
+    opts = opts or {}
+    local ratio_thresh = opts.ratio_threshold or KaleidoManga.DEFAULT_WEBTOON_RATIO
+    local min_page_ratio = opts.min_page_ratio or KaleidoManga.DEFAULT_WEBTOON_MIN_PAGE_RATIO
+    local min_valid_pages = opts.min_valid_pages or 1
+
+    if type(page_dims_list) ~= "table" then
+        return false, { valid_pages = 0, webtoon_pages = 0, ratio = 0.0 }
+    end
+
+    local valid_pages = 0
+    local webtoon_pages = 0
+    for i = 1, #page_dims_list do
+        local dim = page_dims_list[i]
+        if type(dim) == "table" and dim.w and dim.h and dim.w > 0 and dim.h > 0 then
+            valid_pages = valid_pages + 1
+            if KaleidoManga.isWebtoonPage(dim.w, dim.h, ratio_thresh) then
+                webtoon_pages = webtoon_pages + 1
+            end
+        end
+    end
+
+    if valid_pages < min_valid_pages then
+        return false, { valid_pages = valid_pages, webtoon_pages = webtoon_pages, ratio = 0.0 }
+    end
+
+    local ratio = webtoon_pages / valid_pages
+    return ratio >= min_page_ratio, {
+        valid_pages = valid_pages,
+        webtoon_pages = webtoon_pages,
+        ratio = ratio,
+    }
 end
 
 --- Pure double-page spread detector (portrait screen + landscape wide page).

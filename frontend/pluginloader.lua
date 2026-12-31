@@ -47,6 +47,7 @@ local BUILTIN_PLUGINS = {
     ["keepalive"] = true,
     ["komga"] = true,
     ["kosync"] = true,
+    ["library"] = true,
     ["movetoarchive"] = true,
     ["newsdownloader"] = true,
     ["opds"] = true,

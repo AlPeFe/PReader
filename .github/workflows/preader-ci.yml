@@ -37,3 +37,6 @@ jobs:
 
       - name: Run Komga Super-Plugin Unit & Mock Server Tests
         run: luajit spec/preader/test_komga.lua .
+
+      - name: Run Visual Cover Library & Smart Manga Grouping Tests
+        run: luajit spec/preader/test_library.lua .

@@ -23,6 +23,7 @@ local VALID_COVER_KINDS = {
     series = true,
     book = true,
     collection = true,
+    readlist = true,
 }
 
 local function tryLfs()
@@ -251,6 +252,34 @@ function PathUtil.coverFilePath(covers_dir, kind, id, ext)
         return nil, "invalid cover extension"
     end
     local full, err = PathUtil.safeJoin(covers_dir, key .. "." .. ext)
+    if not full then
+        return nil, err
+    end
+    return full, key
+end
+
+-- Build and containment-verify a streamed page cache file path.
+-- Enforces allowlisted book_id key + positive integer page number!
+function PathUtil.streamPageFilePath(stream_dir, book_id, page_num, ext)
+    ext = ext or "jpg"
+    if type(book_id) ~= "string" or book_id == "" then
+        return nil, "invalid book id"
+    end
+    local pnum = tonumber(page_num)
+    if not pnum or pnum < 1 or math.floor(pnum) ~= pnum then
+        return nil, "invalid page number"
+    end
+    if not PathUtil.isSafeCoverKey("b_" .. book_id) then
+        return nil, "unsafe book id rejected"
+    end
+    if not ext:match("^[A-Za-z0-9]+$") then
+        return nil, "invalid page extension"
+    end
+    local key = string.format("page_%s_%04d", book_id, pnum)
+    if not PathUtil.isSafeCoverKey(key) then
+        return nil, "unsafe stream page key rejected"
+    end
+    local full, err = PathUtil.safeJoin(stream_dir, key .. "." .. ext)
     if not full then
         return nil, err
     end

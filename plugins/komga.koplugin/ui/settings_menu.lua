@@ -12,9 +12,10 @@ local PathChooser = require("ui/widget/pathchooser")
 local SpinWidget = require("ui/widget/spinwidget")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
-local _ = require("gettext")
 local T = require("ffi/util").template
 
+local L10n = require("common/l10n")
+local _ = L10n.t
 local KomgaClient = require("api/komga_client")
 local KomgaParse = require("api/komga_parse")
 local NameTemplate = require("domain/name_template")
@@ -714,6 +715,46 @@ function SettingsMenu.buildMenuTable(plugin)
                         local deleted = plugin.cover_cache:clear()
                         UIManager:show(InfoMessage:new{
                             text = T(_("Deleted %1 cached cover file(s)."), deleted),
+                            timeout = 2,
+                        })
+                        if tm then tm:updateItems() end
+                    end,
+                    separator = true,
+                },
+                {
+                    text_func = function()
+                        return T(_("Stream Prefetch Pages: %1"), s:get("stream_prefetch_pages", 2))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm) spinSetting(_("Stream Prefetch Pages (0-5)"), "stream_prefetch_pages", 0, 5, 1, tm) end,
+                },
+                {
+                    text_func = function()
+                        return T(_("Stream Image Conversion: %1"), s:get("stream_convert_format", "jpeg"))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        local order = { jpeg = "png", png = "off", off = "jpeg" }
+                        local cur = s:get("stream_convert_format", "jpeg")
+                        s:set("stream_convert_format", order[cur] or "jpeg")
+                        s:save()
+                        if tm then tm:updateItems() end
+                    end,
+                },
+                {
+                    text_func = function()
+                        local st = plugin.page_streamer and plugin.page_streamer:getStats() or { count = 0, total_bytes = 0 }
+                        return T(_("Stream Cache: %1 pages (%2)"), st.count, formatBytes(st.total_bytes))
+                    end,
+                    enabled = false,
+                },
+                {
+                    text = _("Clear Stream Cache (Delete Pages)"),
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        local deleted = plugin.page_streamer and plugin.page_streamer:clear() or 0
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Deleted %1 streamed page(s)."), deleted),
                             timeout = 2,
                         })
                         if tm then tm:updateItems() end

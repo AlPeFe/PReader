@@ -8,8 +8,9 @@ local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
 local Menu = require("ui/widget/menu")
 local UIManager = require("ui/uimanager")
-local _ = require("gettext")
 local T = require("ffi/util").template
+local L10n = require("common/l10n")
+local _ = L10n.t
 
 local Screen = Device.screen
 

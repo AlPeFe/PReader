@@ -649,6 +649,85 @@ function DownloadQueue:enqueueMultipleSeries(series_list, mode, opts)
     return aggregate
 end
 
+-- KILLER UX v3.0: Enqueue an entire Komga Read List (All / Unread) in curated list order!
+-- mode: "all" | "unread"
+function DownloadQueue:enqueueReadList(readlist, mode, opts)
+    opts = opts or {}
+    mode = mode or "all"
+    if type(readlist) ~= "table" or type(readlist.id) ~= "string" or readlist.id == "" then
+        return nil, "invalid read list"
+    end
+    if not self.client and not opts.books then
+        return nil, "Komga client not configured"
+    end
+
+    local all_books = opts.books
+    if not all_books then
+        local page, err = self.client:getBooksForReadList(readlist.id)
+        if not page then
+            return nil, err or "failed to fetch read list books"
+        end
+        all_books = page.items or {}
+    end
+
+    if self.cache and #all_books > 0 then
+        self.cache:recordBooks(all_books, false)
+        self.cache:flush()
+    end
+
+    local selected
+    if mode == "unread" then
+        selected = Selection.chosen(all_books, Selection.toSet(Selection.unreadIds(all_books)))
+    else
+        selected = all_books
+    end
+
+    -- Group by seriesId so collision disambiguation stays deterministic per series folder
+    local by_series_order = {}
+    local by_series_books = {}
+    for _, b in ipairs(selected) do
+        local sid = (b.seriesId and b.seriesId ~= "") and b.seriesId or "_misc"
+        if not by_series_books[sid] then
+            by_series_books[sid] = {}
+            by_series_order[#by_series_order + 1] = sid
+        end
+        by_series_books[sid][#by_series_books[sid] + 1] = b
+    end
+
+    local summary = {
+        readlist_id = readlist.id,
+        readlist_name = readlist.name or readlist.id,
+        total_books = #all_books,
+        selected_books = #selected,
+        added = 0,
+        skipped = 0,
+        already_queued = 0,
+        failed_plan = 0,
+        items = {},
+    }
+
+    for _, sid in ipairs(by_series_order) do
+        local s_books = by_series_books[sid]
+        local context_books = (self.cache and sid ~= "_misc" and self.cache:getBooksInSeries(sid)) or nil
+        if not context_books or #context_books < #s_books then
+            context_books = s_books
+        end
+        local sub_res, err = self:enqueueBooks(s_books, context_books, opts)
+        if not sub_res then
+            return nil, err
+        end
+        summary.added = summary.added + sub_res.added
+        summary.skipped = summary.skipped + sub_res.skipped
+        summary.already_queued = summary.already_queued + sub_res.already_queued
+        summary.failed_plan = summary.failed_plan + sub_res.failed_plan
+        for _, it in ipairs(sub_res.items) do
+            summary.items[#summary.items + 1] = it
+        end
+    end
+
+    return summary
+end
+
 -- KILLER UX: 1-Tap "Sync All Subscriptions" across every subscribed manga!
 -- Iterates all subscribed series, pulls latest chapter list, enqueues all new unread chapters,
 -- optionally cleans up older finished chapters, and drains the queue (triggering auto-Wi-Fi-off when done!).

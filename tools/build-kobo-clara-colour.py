@@ -57,11 +57,14 @@ REQUIRED_APP_FILES = [
     "git-rev",
     "data/ca-bundle.crt",
     "frontend/ui/kaleido_manga.lua",
+    "frontend/ui/preader_i18n.lua",
     "frontend/socketutil.lua",
     "frontend/httpasync.lua",
     "frontend/luasettings.lua",
     "plugins/komga.koplugin/main.lua",
     "plugins/komga.koplugin/_meta.lua",
+    "plugins/library.koplugin/main.lua",
+    "plugins/library.koplugin/_meta.lua",
 ]
 
 REQUIRED_ROOT_FILES = [
@@ -80,7 +83,7 @@ def get_git_rev(repo_dir: Path, suffix: str) -> str:
         ).strip()
     except Exception:
         sha = "dev"
-    return f"PReader-2.0.0-{sha}_{suffix}"
+    return f"PReader-3.0.0-{sha}_{suffix}"
 
 
 def compute_sha256(file_path: Path) -> str:

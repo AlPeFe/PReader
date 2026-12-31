@@ -221,6 +221,33 @@ function KomgaParse.buildCollectionThumbnailUrl(base, collectionId)
     return base .. "/api/v1/collections/" .. urlencode(collectionId) .. "/thumbnail"
 end
 
+-- Read List endpoints (every ID percent-encoded!)
+function KomgaParse.buildReadListsUrl(base, page, size)
+    local params = {}
+    appendQuery(params, "page", page or 0)
+    appendQuery(params, "size", size or 200)
+    return withQuery(base .. "/api/v1/readlists", params)
+end
+
+function KomgaParse.buildReadListDetailUrl(base, readListId)
+    return base .. "/api/v1/readlists/" .. urlencode(readListId)
+end
+
+function KomgaParse.buildReadListBooksUrl(base, readListId, page, size)
+    local params = {}
+    if page ~= nil or size ~= nil then
+        appendQuery(params, "page", page or 0)
+        appendQuery(params, "size", size or 500)
+    else
+        appendQuery(params, "unpaged", "true")
+    end
+    return withQuery(base .. "/api/v1/readlists/" .. urlencode(readListId) .. "/books", params)
+end
+
+function KomgaParse.buildReadListThumbnailUrl(base, readListId)
+    return base .. "/api/v1/readlists/" .. urlencode(readListId) .. "/thumbnail"
+end
+
 -- Null-safe type guards: rapidjson decodes JSON null as lightuserdata, dkjson/json as userdata/function.
 local function asTable(v) return type(v) == "table" and v or nil end
 local function asString(v) return type(v) == "string" and v or nil end
@@ -442,6 +469,38 @@ function KomgaParse.parseCollectionsPage(t)
                 lastModified = asString(c.lastModified) or "",
             }
         end
+    end
+    return {
+        totalPages = asNumber(t.totalPages) or 1,
+        totalElements = asNumber(t.totalElements) or #items,
+        page = asNumber(t.number) or 0,
+        items = items,
+    }
+end
+
+function KomgaParse.parseReadList(r)
+    if type(r) ~= "table" or not asString(r.id) then return nil end
+    local bids = parseStringList(r.bookIds)
+    return {
+        id = r.id,
+        name = asString(r.name) or "Untitled Read List",
+        summary = asString(r.summary) or "",
+        ordered = asBool(r.ordered),
+        bookIds = bids,
+        booksCount = #bids,
+        lastModified = asString(r.lastModified) or "",
+    }
+end
+
+function KomgaParse.parseReadListsPage(t)
+    if type(t) ~= "table" then
+        return { totalPages = 1, totalElements = 0, page = 0, items = {} }
+    end
+    local items = {}
+    local content = asTable(t.content) or {}
+    for _, r in ipairs(content) do
+        local parsed = KomgaParse.parseReadList(r)
+        if parsed then items[#items + 1] = parsed end
     end
     return {
         totalPages = asNumber(t.totalPages) or 1,

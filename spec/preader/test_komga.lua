@@ -432,6 +432,7 @@ end
 local Redact = require("common/redact")
 local PathUtil = require("common/pathutil")
 local Settings = require("common/settings")
+local L10n = require("common/l10n")
 local KomgaParse = require("api/komga_parse")
 local KomgaClient = require("api/komga_client")
 local CacheStore = require("storage/cache_store")
@@ -443,6 +444,7 @@ local DownloadPlan = require("domain/download_plan")
 local Selection = require("domain/selection")
 local Retry = require("domain/retry")
 local DownloadQueue = require("domain/download_queue")
+local PageStreamer = require("domain/page_streamer")
 local SyncEngine = require("domain/sync_engine")
 local Converter = require("domain/converter")
 local ReaderBridge = require("domain/reader_bridge")
@@ -466,7 +468,11 @@ test("luajit -bl passes on EVERY .lua file in komga.koplugin", function()
 end)
 
 test("All internal plugin require() calls are strictly at top-level (PluginLoader package.path safety)", function()
-    local internal_prefixes = { "api/", "common/", "domain/", "storage/", "ui/browser", "ui/chapter_picker", "ui/grid_menu", "ui/list_menu", "ui/queue_dialog", "ui/settings_menu" }
+    local internal_prefixes = {
+        "api/", "common/", "domain/", "storage/",
+        "ui/browser", "ui/chapter_picker", "ui/grid_menu", "ui/list_menu",
+        "ui/queue_dialog", "ui/settings_menu", "ui/stream_reader",
+    }
     local p = io.popen("find " .. shellQuote(plugin_root) .. " -name '*.lua' | sort")
     for path in p:lines() do
         local fh = assert(io.open(path, "r"))
@@ -1388,6 +1394,214 @@ test("Smart Continue Reading Hero: 100% offline resume, offline next-chapter aut
     assertEq(c3.online, true)
     assertEq(c3.is_downloaded, false)
     assertTrue(c3.mode == "download_resume" or c3.mode == "download_next")
+end)
+
+--------------------------------------------------------------------------------
+-- 6. v3.0 On-Demand Page Streaming, Read Lists & Native Spanish Localization
+--------------------------------------------------------------------------------
+print("\n[6] v3.0 Page Streaming, Read Lists & Native Spanish Localization Tests")
+
+test("KomgaParse percent-encodes Read List URLs and parses Read List DTOs cleanly", function()
+    local tricky_id = "rl/dark sci-fi#1?x=2"
+    local u_detail = KomgaParse.buildReadListDetailUrl("https://komga.example", tricky_id)
+    assertTrue(u_detail:find("rl%%2Fdark%%20sci%-fi%%231%%3Fx%%3D2", 1) ~= nil, "readListId not encoded: " .. u_detail)
+    local u_books = KomgaParse.buildReadListBooksUrl("https://komga.example", tricky_id)
+    assertTrue(u_books:find("rl%%2Fdark%%20sci%-fi%%231%%3Fx%%3D2/books", 1) ~= nil, "readList books URL not encoded: " .. u_books)
+    local u_thumb = KomgaParse.buildReadListThumbnailUrl("https://komga.example", tricky_id)
+    assertTrue(u_thumb:find("rl%%2Fdark%%20sci%-fi%%231%%3Fx%%3D2/thumbnail", 1) ~= nil, "readList thumb URL not encoded: " .. u_thumb)
+
+    local parsed = KomgaParse.parseReadList({
+        id = "rl-1",
+        name = "Top Seinen",
+        summary = "Best picks",
+        ordered = true,
+        bookIds = { "b1", "b2", "b3" },
+        lastModified = "2026-03-01T00:00:00Z",
+    })
+    assertEq(parsed.id, "rl-1")
+    assertEq(parsed.name, "Top Seinen")
+    assertEq(parsed.booksCount, 3)
+    assertTrue(parsed.ordered)
+end)
+
+test("KILLER UX v3.0: On-Demand Page Streaming + AVIF/WebP convert + prefetch + bounded LRU eviction + progress sync", function()
+    local stream_dir = TEST_TMP .. "/komga_stream"
+    local streamer = PageStreamer.new{
+        client = client,
+        cache = cache,
+        sync_engine = sync_engine,
+        settings = settings,
+        cache_dir = stream_dir,
+        max_pages = 3,
+        max_bytes = 512 * 1024,
+    }
+
+    -- 1. Reject path traversal / unsafe book IDs
+    local bad_p, bad_err = streamer:getPagePath("../../etc/passwd", 1)
+    assertEq(bad_p, nil, "Traversal book_id must be rejected")
+    assertTrue(bad_err ~= nil)
+
+    -- 2. Load 5-page metadata from live mock server
+    local pages, perr = streamer:loadBookPages("b-ber-2")
+    assertTrue(pages ~= nil and #pages == 5, "Expected 5 pages: " .. tostring(perr))
+    assertEq(PageStreamer.resolveConvertFormat(pages[1], "jpeg"), nil, "Native JPEG needs no convert")
+    assertEq(PageStreamer.resolveConvertFormat(pages[2], "jpeg"), "jpeg", "AVIF must convert to jpeg")
+    assertEq(PageStreamer.resolveConvertFormat(pages[3], "jpeg"), "jpeg", "WebP must convert to jpeg")
+
+    -- 3. Stream pages 1 (JPEG), 2 (AVIF->jpeg), 3 (WebP->jpeg)
+    local p1, m1 = streamer:getPagePath("b-ber-2", 1)
+    local p2, m2 = streamer:getPagePath("b-ber-2", 2)
+    local p3, m3 = streamer:getPagePath("b-ber-2", 3)
+    assertTrue(p1 and fileExists(p1) and m1.cached == false and m1.converted == nil)
+    assertTrue(p2 and fileExists(p2) and m2.converted == "jpeg")
+    assertTrue(p3 and fileExists(p3) and m3.converted == "jpeg")
+    assertEq(streamer:getStats().count, 3)
+
+    -- Verify live mock server received convert=jpeg ONLY for AVIF/WebP pages!
+    local stats_pg = client:requestJson(BASE_URL .. "/__mock/stats", { no_retry = true })
+    assertTrue(#stats_pg.page_requests >= 3)
+    local seen_p1, seen_p2, seen_p3 = false, false, false
+    for _, req in ipairs(stats_pg.page_requests) do
+        if req.bookId == "b-ber-2" and req.page == 1 then seen_p1 = (req.convert == nil or type(req.convert) == "function") end
+        if req.bookId == "b-ber-2" and req.page == 2 then seen_p2 = (req.convert == "jpeg") end
+        if req.bookId == "b-ber-2" and req.page == 3 then seen_p3 = (req.convert == "jpeg") end
+    end
+    assertTrue(seen_p1, "Page 1 native JPEG should not send convert param")
+    assertTrue(seen_p2, "Page 2 AVIF must send convert=jpeg")
+    assertTrue(seen_p3, "Page 3 WebP must send convert=jpeg")
+
+    -- 4. Cache hit touches LRU atime on page 1 so page 2 & 3 become oldest
+    local p1_hit, m1_hit = streamer:getPagePath("b-ber-2", 1)
+    assertEq(p1_hit, p1)
+    assertTrue(m1_hit.cached == true)
+
+    -- 5. Prefetch next 2 pages (pages 4 & 5) -> with max_pages=3, oldest pages (2 & 3) MUST be evicted from disk!
+    local pf = streamer:prefetchPages("b-ber-2", 3, 5, 2)
+    assertEq(pf.prefetched, 2)
+    assertEq(pf.errors, 0)
+    assertEq(streamer:getStats().count, 3, "Bounded LRU cache must stay capped at max_pages=3")
+    assertTrue(fileExists(p1), "Recently touched page 1 must survive LRU eviction")
+    assertFalse(fileExists(p2), "Oldest page 2 must be evicted from disk")
+    assertFalse(fileExists(p3), "Second oldest page 3 must be evicted from disk")
+
+    -- Repeating prefetch on pages 4 & 5 skips both (already cached!)
+    local pf2 = streamer:prefetchPages("b-ber-2", 3, 5, 2)
+    assertEq(pf2.prefetched, 0)
+    assertEq(pf2.skipped, 2)
+
+    -- 6. Two-way Komga read-progress sync during streaming!
+    online_flag = true
+    local ok_s1 = streamer:syncProgress("b-ber-2", 4, 5)
+    assertTrue(ok_s1, "Stream progress sync page 4/5 must succeed")
+    local rp_mid = client:getReadProgress("b-ber-2")
+    assertEq(rp_mid.page, 4)
+    assertEq(rp_mid.completed, false)
+
+    local ok_s2 = streamer:syncProgress("b-ber-2", 5, 5)
+    assertTrue(ok_s2, "Stream progress sync final page 5/5 must mark completed")
+    local rp_end = client:getReadProgress("b-ber-2")
+    assertEq(rp_end.page, 5)
+    assertEq(rp_end.completed, true)
+
+    -- 7. Clear stream cache deletes all remaining page files from disk!
+    local cleared = streamer:clear()
+    assertEq(cleared, 3, "clear() must delete all 3 cached streamed pages")
+    assertFalse(fileExists(p1))
+    assertEq(streamer:getStats().count, 0)
+end)
+
+test("KILLER UX v3.0: Komga Read Lists browsing, thumbnail cache, preserved list order & bulk download", function()
+    local rls, err = client:getReadLists()
+    assertTrue(rls ~= nil and #rls.items == 1, "Expected 1 read list: " .. tostring(err))
+    local rl = rls.items[1]
+    assertEq(rl.id, "rl-classics")
+    assertEq(rl.name, "Dark Sci-Fi Classics")
+    assertEq(rl.booksCount, 4)
+
+    -- Detail & cover thumbnail fetch
+    local detail = client:getReadList("rl-classics")
+    assertEq(detail.summary, "Curated cross-series reading order")
+    local rl_cc = CoverCache.new{ covers_dir = TEST_TMP .. "/rl_covers", max_files = 10 }
+    local thumb_p = rl_cc:fetchCover(client, "readlist", "rl-classics", rl.lastModified)
+    assertTrue(thumb_p ~= nil and fileExists(thumb_p), "Read list thumbnail must download & cache cleanly")
+
+    -- Books preserve exact Read List order across Berserk & Akira!
+    local rl_books = client:getBooksForReadList("rl-classics")
+    assertEq(#rl_books.items, 4)
+    assertEq(rl_books.items[1].id, "b-ber-1")
+    assertEq(rl_books.items[2].id, "b-aki-1")
+    assertEq(rl_books.items[3].id, "b-ber-2")
+    assertEq(rl_books.items[4].id, "b-aki-2")
+
+    -- Bulk download entire Read List ("all") into a fresh download dir
+    local rl_dl_dir = TEST_TMP .. "/rl_downloads"
+    os.execute("mkdir -p " .. shellQuote(rl_dl_dir))
+    local rl_cache = CacheStore.open{ path = TEST_TMP .. "/rl_cache.lua" }
+    local rl_q = DownloadQueue.new{
+        client = client,
+        cache = rl_cache,
+        settings = settings,
+        download_dir = rl_dl_dir,
+        free_bytes_fn = function() return 2048 * 1024 * 1024 end,
+    }
+    local enq_all, enq_err = rl_q:enqueueReadList(rl, "all")
+    assertTrue(enq_all ~= nil, "enqueueReadList failed: " .. tostring(enq_err))
+    assertEq(enq_all.total_books, 4)
+    assertEq(enq_all.selected_books, 4)
+    assertEq(enq_all.added, 4)
+
+    local rl_stats = rl_q:runAll()
+    assertEq(rl_stats.done, 4)
+    assertEq(rl_stats.failed, 0)
+    assertTrue(fileExists(rl_dl_dir .. "/Berserk/0001.cbz"))
+    assertTrue(fileExists(rl_dl_dir .. "/Akira/0001.cbz"))
+    assertTrue(fileExists(rl_dl_dir .. "/Berserk/0002.cbz"))
+    assertTrue(fileExists(rl_dl_dir .. "/Akira/0002.cbr"))
+
+    -- Bulk download Read List ("unread") skips completed b-ber-1 and b-ber-2 (completed above)!
+    local rl_dl_dir2 = TEST_TMP .. "/rl_downloads_unread"
+    os.execute("mkdir -p " .. shellQuote(rl_dl_dir2))
+    local rl_q2 = DownloadQueue.new{
+        client = client,
+        cache = CacheStore.open{ path = TEST_TMP .. "/rl_cache2.lua" },
+        settings = settings,
+        download_dir = rl_dl_dir2,
+    }
+    local enq_unread = rl_q2:enqueueReadList(rl, "unread")
+    assertEq(enq_unread.selected_books, 2, "Only 2 unread books (b-aki-1, b-aki-2) should be selected")
+    assertEq(enq_unread.added, 2)
+end)
+
+test("Native Spanish Localization (common/l10n.lua): ES translations & English passthrough", function()
+    -- Spanish (es_ES)
+    L10n.setLanguage("es_ES")
+    assertTrue(L10n.isSpanish())
+    assertEq(L10n.t("Komga Manga Hub"), "Centro Manga Komga")
+    assertEq(L10n.t("Read Lists"), "Listas de lectura")
+    assertEq(L10n.t("⚡ Stream Now (No Download)"), "⚡ Leer en streaming (sin descargar)")
+    assertEq(L10n.t("Sync Subscriptions (Download New Chapters)"), "Sincronizar suscripciones (descargar nuevos capítulos)")
+    assertEq(L10n.t("Server & Security"), "Servidor y seguridad")
+
+    -- Verify Continue Reading Hero localizes into Spanish automatically!
+    local es_hero = ReaderBridge.formatContinueReadingHero({
+        mode = "resume",
+        book = { number = "2", page = 12, pagesCount = 40, seriesTitle = "Berserk" },
+        is_downloaded = true,
+    })
+    assertEq(es_hero.title, "Seguir leyendo: Berserk #2")
+
+    -- Short code "es" also matches
+    L10n.setLanguage("es")
+    assertTrue(L10n.isSpanish())
+    assertEq(L10n.t("Download Queue"), "Cola de descargas")
+
+    -- Non-Spanish falls back cleanly to English
+    L10n.setLanguage("en")
+    assertFalse(L10n.isSpanish())
+    assertEq(L10n.t("Komga Manga Hub"), "Komga Manga Hub")
+    assertEq(L10n.t("Read Lists"), "Read Lists")
+
+    L10n.setLanguage(nil)
 end)
 
 --------------------------------------------------------------------------------

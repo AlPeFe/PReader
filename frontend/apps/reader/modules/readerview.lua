@@ -282,23 +282,28 @@ function ReaderView:paintTo(bb, x, y)
             kaleido_meta = self.document:getLastDrawnKaleidoMeta()
         end
 
-        if kaleido_meta then
-            if kaleido_meta.is_colored then
-                -- Engage GCC16 + CFA_EINK_G2 + Y8_Y4_S dithering on color pages
+        if kaleido_meta or (self.page_scroll and self._scroll_has_color) then
+            local has_color = (kaleido_meta and kaleido_meta.is_colored) or (self.page_scroll and self._scroll_has_color)
+            if has_color then
+                -- Engage GCC16 + CFA_EINK_G2 + Y8_Y4_S dithering on color pages / color webtoon strips
                 self.dialog.dithered = true
             else
                 -- Crisp 300 PPI GLR16 on B&W manga pages (no CFA_EINK_G2 blur, no forced per-page flash)
                 self.dialog.dithered = colorful or false
             end
 
-            if not self.page_scroll and self.state.drawn == false then
-                if G_reader_settings:nilOrTrue("preader_kaleido_ghost_busting") then
+            -- In continuous vertical scroll / Webtoon Mode, avoid excessive full flashes mid-scroll
+            -- while still preserving clean color rendering above; only ghost-bust in paged mode.
+            if not self.page_scroll and not self.currently_scrolling and self.state.drawn == false then
+                if G_reader_settings:nilOrTrue("preader_kaleido_ghost_busting") and kaleido_meta then
                     local should_flash, reason = KaleidoManga.shouldForceFullRefresh(self._preader_last_meta, kaleido_meta)
                     if should_flash then
                         logger.dbg("KaleidoManga: forcing full refresh, reason:", reason)
                         UIManager:setDirty(nil, "full")
                     end
                 end
+                self._preader_last_meta = kaleido_meta
+            elseif self.page_scroll and kaleido_meta then
                 self._preader_last_meta = kaleido_meta
             end
         elseif self.document.hw_dithering then
@@ -413,6 +418,7 @@ end
 
 function ReaderView:drawScrollPages(bb, x, y)
     local pos = Geom:new{x = x , y = y}
+    self._scroll_has_color = false
     for page, state in ipairs(self.page_states) do
         self.document:drawPage(
             bb,
@@ -424,6 +430,12 @@ function ReaderView:drawScrollPages(bb, x, y)
             state.rotation,
             state.gamma,
             state.saturation)
+        if self.document.getLastDrawnKaleidoMeta then
+            local meta = self.document:getLastDrawnKaleidoMeta()
+            if meta and meta.is_colored then
+                self._scroll_has_color = true
+            end
+        end
         pos.y = pos.y + state.visible_area.h
         -- draw page gap if not the last part
         if page ~= #self.page_states then
@@ -485,7 +497,9 @@ function ReaderView:getScrollPageRect(page, rect_p)
 end
 
 function ReaderView:drawPageGap(bb, x, y)
-    bb:paintRect(x, y, self.dimen.w, self.page_gap.height, self.page_gap.color)
+    if self.page_gap.height > 0 then
+        bb:paintRect(x, y, self.dimen.w, self.page_gap.height, self.page_gap.color)
+    end
 end
 
 function ReaderView:drawSinglePage(bb, x, y)

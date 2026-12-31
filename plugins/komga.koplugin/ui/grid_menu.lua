@@ -21,7 +21,8 @@ local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
-local _ = require("gettext")
+local L10n = require("common/l10n")
+local _ = L10n.t
 
 local Screen = Device.screen
 

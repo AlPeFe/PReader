@@ -522,6 +522,25 @@ function KomgaClient:getSeriesForCollection(collectionId)
     end, KomgaParse.parseSeriesPage)
 end
 
+-- Read Lists (Listas de lectura)
+function KomgaClient:getReadLists()
+    return self:_fetchAllPages(function(page, size)
+        return KomgaParse.buildReadListsUrl(self.base_url, page, size)
+    end, KomgaParse.parseReadListsPage)
+end
+
+function KomgaClient:getReadList(readListId)
+    local raw, err, code = self:requestJson(KomgaParse.buildReadListDetailUrl(self.base_url, readListId))
+    if not raw then return nil, err, code end
+    return KomgaParse.parseReadList(raw)
+end
+
+function KomgaClient:getBooksForReadList(readListId)
+    local raw, err, code = self:requestJson(KomgaParse.buildReadListBooksUrl(self.base_url, readListId))
+    if not raw then return nil, err, code end
+    return KomgaParse.parseBooksPage(raw)
+end
+
 -- Read progress sync
 function KomgaClient:getReadProgress(bookId)
     local book, err, code = self:getBook(bookId)
@@ -638,6 +657,10 @@ end
 
 function KomgaClient:downloadCollectionThumbnail(collectionId)
     return self:_downloadImage(KomgaParse.buildCollectionThumbnailUrl(self.base_url, collectionId))
+end
+
+function KomgaClient:downloadReadListThumbnail(readListId)
+    return self:_downloadImage(KomgaParse.buildReadListThumbnailUrl(self.base_url, readListId))
 end
 
 -- Streaming file download to `dest_part_path` with stall timeout (`block=15, total=-1`),

@@ -69,9 +69,13 @@ end
 local function safeLoadIndex(path)
     local f = io.open(path, "rb")
     if not f then return {} end
+    local magic = f:read(1)
     f:close()
-    local fn = loadfile(path, "t", {})
+    if magic == "\27" then return {} end
+    local sandbox = {}
+    local fn = loadfile(path, "t", sandbox)
     if not fn then return {} end
+    if setfenv then setfenv(fn, sandbox) end
     local ok, data = pcall(fn)
     if ok and type(data) == "table" then return data end
     return {}
@@ -232,6 +236,8 @@ function CoverCache:fetchCover(client, kind, id, last_modified, opts)
         bytes, err = client:downloadSeriesThumbnail(id)
     elseif kind == "collection" then
         bytes, err = client:downloadCollectionThumbnail(id)
+    elseif kind == "readlist" then
+        bytes, err = client:downloadReadListThumbnail(id)
     elseif kind == "book" then
         bytes, err = client:downloadBookThumbnail(id)
     else

@@ -36,8 +36,12 @@ Settings.DEFAULTS = {
     auto_manga_mode = true,           -- Auto RTL + PReader Manga Mode for RIGHT_TO_LEFT manga
     skip_end_of_book_prompt = false,
 
-    -- Image Compatibility
+    -- Image Compatibility & Streaming
     convert_unsupported_images = "jpeg", -- "jpeg" | "png" | "off"
+    stream_convert_format = "jpeg",      -- "jpeg" | "png" | "off" (converts AVIF/HEIF/JXL/WebP when streaming)
+    stream_cache_max_mb = 32,            -- Bounded LRU stream page cache (MB)
+    stream_cache_max_pages = 40,         -- Bounded LRU stream page cache (max files)
+    stream_prefetch_pages = 2,           -- Next N pages prefetched during streaming (0-5)
 
     -- UI & Cover Cache
     view_mode = "grid",               -- "grid" (3x3 color covers) | "list"

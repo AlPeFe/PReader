@@ -122,6 +122,7 @@ local order = {
         "menu_activate",
     },
     tools = {
+        "preader_library",
         "komga",
         "----------------------------",
         "read_timer",
@@ -175,6 +176,8 @@ local order = {
     },
     reader = {},
     main = {
+        "preader_library",
+        "----------------------------",
         "history",
         "open_last_document",
         "----------------------------",
