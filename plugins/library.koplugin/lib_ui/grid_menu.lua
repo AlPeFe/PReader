@@ -56,7 +56,7 @@ local function pickTitleFace(text, box_width, max_height)
     end
 
     local chosen = 12
-    for _, size in ipairs({ 16, 15, 14, 13, 12 }) do
+    for __, size in ipairs({ 16, 15, 14, 13, 12 }) do
         local scaled_px = Screen:scaleBySize(size)
         local chars_per_line = math.max(6, math.floor(box_width / (scaled_px * 0.56)))
         local est_lines = math.max(1, math.ceil(math.max(1, len) / chars_per_line))

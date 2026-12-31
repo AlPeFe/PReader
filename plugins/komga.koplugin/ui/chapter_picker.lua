@@ -83,7 +83,7 @@ function ChapterPicker.show(plugin, opts)
 
     local function downloadedMap()
         local map = {}
-        for _, b in ipairs(all_books) do
+        for __, b in ipairs(all_books) do
             local lp = plugin.cache:getLocalPath(b.id)
             if lp then map[b.id] = lp end
         end
@@ -314,7 +314,7 @@ function ChapterPicker.show(plugin, opts)
             { "downloaded", _("Downloaded Only") },
         }
         local rows = {}
-        for _, m in ipairs(modes) do
+        for __, m in ipairs(modes) do
             rows[#rows + 1] = {{
                 text = (filter_mode == m[1] and "● " or "○ ") .. m[2],
                 callback = function()
@@ -352,7 +352,7 @@ function ChapterPicker.show(plugin, opts)
                 callback = function()
                     UIManager:close(dlg)
                     local vis = visibleBooks()
-                    for _, b in ipairs(vis) do selected_ids[b.id] = true end
+                    for __, b in ipairs(vis) do selected_ids[b.id] = true end
                     rebuild()
                 end,
             }}
@@ -436,7 +436,7 @@ function ChapterPicker.show(plugin, opts)
                     UIManager:close(dlg)
                     local ok = plugin.sync_engine:markSeriesReadStatus(series, true)
                     if ok then
-                        for _, b in ipairs(all_books) do b.completed = true; b.inProgress = false end
+                        for __, b in ipairs(all_books) do b.completed = true; b.inProgress = false end
                         rebuild()
                     end
                 end,
@@ -447,7 +447,7 @@ function ChapterPicker.show(plugin, opts)
                     UIManager:close(dlg)
                     local ok = plugin.sync_engine:markSeriesReadStatus(series, false)
                     if ok then
-                        for _, b in ipairs(all_books) do b.completed = false; b.inProgress = false; b.page = 0 end
+                        for __, b in ipairs(all_books) do b.completed = false; b.inProgress = false; b.page = 0 end
                         rebuild()
                     end
                 end,
@@ -472,7 +472,7 @@ function ChapterPicker.show(plugin, opts)
     local function buildEntries()
         local vis, dl = visibleBooks()
         local entries = {}
-        for _, book in ipairs(vis) do
+        for __, book in ipairs(vis) do
             local is_dl = dl[book.id] ~= nil
             local label = (book.title and book.title ~= "") and book.title or ("Chapter " .. tostring(book.number))
             if book.number and book.number ~= "" and not label:find(tostring(book.number), 1, true) then

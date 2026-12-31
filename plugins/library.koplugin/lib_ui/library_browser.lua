@@ -46,7 +46,7 @@ local SORT_OPTIONS = {
 }
 
 local function sortLabel(sort_id)
-    for _, opt in ipairs(SORT_OPTIONS) do
+    for __, opt in ipairs(SORT_OPTIONS) do
         if opt.id == sort_id then return _(opt.label_key) end
     end
     return _("Recent")
@@ -142,7 +142,7 @@ function LibraryBrowser.show(plugin)
         local auto_covers = s:get("auto_extract_covers", true)
         local entries = {}
 
-        for _, c in ipairs(cards) do
+        for __, c in ipairs(cards) do
             local card = c
             local count_badge = nil
             local status_badge = nil
@@ -305,7 +305,7 @@ function LibraryBrowser.show(plugin)
     local function openOptionsDialog()
         local dlg
         local sort_buttons = {}
-        for _, opt in ipairs(SORT_OPTIONS) do
+        for __, opt in ipairs(SORT_OPTIONS) do
             local o = opt
             local prefix = (active_sort == o.id) and "● " or "○ "
             sort_buttons[#sort_buttons + 1] = {

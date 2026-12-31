@@ -79,12 +79,39 @@ local KaleidoManga = {
     },
 }
 
---- Return accurate byte size for a BlitBuffer (works with real KOReader BB and test mocks).
+-- Safe optional member lookup that never throws on LuaJIT FFI cdata structs
+-- (indexing a non-existent member on cdata raises an error in LuaJIT).
+local function getOptionalField(obj, field)
+    if type(obj) == "table" then
+        return obj[field]
+    end
+    local ok, val = pcall(function() return obj[field] end)
+    if ok then
+        return val
+    end
+    return nil
+end
+
+local function getBBType(bb, BB, default_type)
+    local get_type = getOptionalField(bb, "getType")
+    if type(get_type) == "function" then
+        local t = get_type(bb)
+        if t ~= nil then
+            return t
+        end
+    end
+    if type(bb) == "table" and bb.fmt ~= nil then
+        return bb.fmt
+    end
+    return default_type
+end
+
+--- Return accurate byte size for a BlitBuffer (works with real KOReader FFI cdata BB and test mocks).
 function KaleidoManga.getBBByteSize(bb)
     if not bb then
         return 0
     end
-    if type(bb.getSize) == "function" then
+    if type(bb) == "table" and type(bb.getSize) == "function" then
         local sz = bb:getSize()
         if type(sz) == "number" then
             return sz
@@ -97,7 +124,7 @@ function KaleidoManga.getBBByteSize(bb)
     end
     local w = tonumber(bb.w) or 0
     local BB = getBlitbuffer()
-    local bb_type = bb.getType and bb:getType() or bb.fmt or BB.TYPE_BB8
+    local bb_type = getBBType(bb, BB, BB.TYPE_BB8)
     local bpp = 1
     if bb_type == BB.TYPE_BBRGB32 then
         bpp = 4
@@ -163,7 +190,7 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
     local is_bgr = opts.is_bgr == true
 
     local BB = getBlitbuffer()
-    local bb_type = (bb.getType and bb:getType()) or bb.fmt or BB.TYPE_BB8
+    local bb_type = getBBType(bb, BB, BB.TYPE_BB8)
     local is_rgb32 = (bb_type == BB.TYPE_BBRGB32)
     local is_rgb24 = (bb_type == BB.TYPE_BBRGB24)
     local is_bb8 = (bb_type == BB.TYPE_BB8)
@@ -567,7 +594,7 @@ function KaleidoManga.compactRGB32ToBB8(bb, is_bgr, derainbow_strength, bb_facto
         return bb, KaleidoManga.getBBByteSize(bb)
     end
 
-    local bb_type = (bb.getType and bb:getType()) or bb.fmt
+    local bb_type = getBBType(bb, BB)
     if bb_type == BB.TYPE_BB8 then
         if derainbow_strength and derainbow_strength > 0 then
             KaleidoManga.derainbowBB8InPlace(bb, derainbow_strength)
@@ -584,7 +611,8 @@ function KaleidoManga.compactRGB32ToBB8(bb, is_bgr, derainbow_strength, bb_facto
         return bb, KaleidoManga.getBBByteSize(bb)
     end
 
-    local new_bb_fn = BB.new or (bb.new and function(nw, nh, fmt) return bb.new(nw, nh, fmt) end)
+    local bb_new = (type(bb) == "table") and bb.new or nil
+    local new_bb_fn = BB.new or (bb_new and function(nw, nh, fmt) return bb_new(nw, nh, fmt) end)
     if not new_bb_fn then
         return bb, KaleidoManga.getBBByteSize(bb)
     end
@@ -634,7 +662,8 @@ function KaleidoManga.compactRGB32ToBB8(bb, is_bgr, derainbow_strength, bb_facto
         end
     else
         -- Cannot copy pixel buffers; release new_bb and keep original safely
-        if new_bb.free then new_bb:free() end
+        local free_new = getOptionalField(new_bb, "free")
+        if type(free_new) == "function" then free_new(new_bb) end
         return bb, KaleidoManga.getBBByteSize(bb)
     end
 
@@ -642,8 +671,9 @@ function KaleidoManga.compactRGB32ToBB8(bb, is_bgr, derainbow_strength, bb_facto
         KaleidoManga.derainbowBB8InPlace(new_bb, derainbow_strength)
     end
 
-    if bb.free then
-        bb:free()
+    local free_old = getOptionalField(bb, "free")
+    if type(free_old) == "function" then
+        free_old(bb)
     end
 
     return new_bb, dst_stride * h
@@ -666,13 +696,14 @@ function KaleidoManga.boostColorSaturation(bb, factor, is_bgr)
         return bb, false
     end
 
-    if type(bb.adjustSaturation) == "function" then
-        bb:adjustSaturation(factor)
+    local adjust_sat = getOptionalField(bb, "adjustSaturation")
+    if type(adjust_sat) == "function" then
+        adjust_sat(bb, factor)
         return bb, true
     end
 
     local BB = getBlitbuffer()
-    local bb_type = (bb.getType and bb:getType()) or bb.fmt
+    local bb_type = getBBType(bb, BB)
     local bpp
     if bb_type == BB.TYPE_BBRGB32 then
         bpp = 4
@@ -1047,7 +1078,7 @@ function KaleidoManga.detectContentBBox(bb, opts)
     local is_bgr = opts.is_bgr == true
 
     local BB = getBlitbuffer()
-    local bb_type = (bb.getType and bb:getType()) or bb.fmt or BB.TYPE_BB8
+    local bb_type = getBBType(bb, BB, BB.TYPE_BB8)
     local is_bb8 = (bb_type == BB.TYPE_BB8)
     local bpp
     if is_bb8 then
@@ -1630,7 +1661,7 @@ function KaleidoManga.enhanceMangaContrastBB8(bb, preset)
     end
 
     local BB = getBlitbuffer()
-    local bb_type = (bb.getType and bb:getType()) or bb.fmt or BB.TYPE_BB8
+    local bb_type = getBBType(bb, BB, BB.TYPE_BB8)
     if bb_type ~= BB.TYPE_BB8 then
         return bb, false
     end

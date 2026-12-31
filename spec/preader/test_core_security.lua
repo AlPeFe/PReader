@@ -504,5 +504,66 @@ test("build-kobo-clara-colour.py git-rev format is 100% compatible with real fro
     assert(plat == "kobo", "expected platform kobo, got: " .. tostring(plat))
 end)
 
+-- 8. Test LuaSettings bundled plugin defaults allowlist (gestures & hotkeys) + RCE block on non-bundled paths
+test("LuaSettings loads bundled gestures.koplugin and hotkeys.koplugin defaults.lua cleanly", function()
+    package.loaded["device"] = {
+        model = "Kobo_spaColour",
+        hasFrontlight = function() return true end,
+        hasNaturalLight = function() return true end,
+        hasWifiToggle = function() return true end,
+        hasKeys = function() return false end,
+        hasKeyboard = function() return false end,
+        supportsGamepad = function() return false end,
+        isTouchDevice = function() return true end,
+        isKindle = function() return false end,
+        isKobo = function() return true end,
+        isAndroid = function() return false end,
+        hasColorScreen = function() return true end,
+    }
+    package.loaded["util"] = {
+        urlEncode = function(s) return s end,
+        arrayContains = function() return false end,
+    }
+    -- Note: LuaSettings checks relative path plugins/<name>.koplugin/defaults.lua
+    local orig_io_open = io.open
+    local orig_loadfile = loadfile
+    io.open = function(p, m)
+        if type(p) == "string" and p:match("^plugins/") then
+            return orig_io_open(repo_root .. "/" .. p, m)
+        end
+        return orig_io_open(p, m)
+    end
+    loadfile = function(p, m, env)
+        if type(p) == "string" and p:match("^plugins/") then
+            return orig_loadfile(repo_root .. "/" .. p, m, env)
+        end
+        return orig_loadfile(p, m, env)
+    end
+    local ok_run, err_run = pcall(function()
+        local g = LuaSettings:open("plugins/gestures.koplugin/defaults.lua")
+        assert(type(g:readSetting("gesture_fm")) == "table", "gesture_fm table must load from gestures defaults.lua")
+        assert(type(g:readSetting("gesture_reader")) == "table", "gesture_reader table must load from gestures defaults.lua")
+
+        local h = LuaSettings:open("plugins/hotkeys.koplugin/defaults.lua")
+        assert(type(h.data) == "table" and next(h.data) ~= nil, "hotkeys defaults.lua must load non-empty table")
+
+        -- Non-bundled path (e.g. .sdr or /tmp) MUST NOT have require() access
+        local tmp = "/tmp/preader_test_require_blocked.lua"
+        local f = assert(orig_io_open(tmp, "wb"))
+        f:write('local d = require("device"); return { leaked = true }\n')
+        f:close()
+        local bad = LuaSettings:open(tmp)
+        os.remove(tmp)
+        assert(bad:readSetting("leaked") == nil, "require() MUST be blocked outside bundled plugin defaults.lua!")
+
+        -- Traversal path disguised as plugins/../tmp/defaults.lua MUST be blocked
+        local bad_trav = LuaSettings:open("plugins/../tmp/preader_trav/defaults.lua")
+        assert(next(bad_trav.data) == nil, "traversal path must not get plugin defaults allowlist")
+    end)
+    io.open = orig_io_open
+    loadfile = orig_loadfile
+    assert(ok_run, err_run)
+end)
+
 print(string.format("\nCore Security Tests: %d passed, %d failed", passed, failed))
 os.exit(failed == 0 and 0 or 1)

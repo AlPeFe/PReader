@@ -294,11 +294,11 @@ function Browser.showSeriesActionMenu(plugin, series, opts)
                     plugin.cache:flush()
                     -- Pick first in-progress or first unread chapter (fallback: first chapter)
                     local target = books[1]
-                    for _, b in ipairs(books) do
+                    for __, b in ipairs(books) do
                         if b.inProgress then target = b; break end
                     end
                     if target == books[1] and target.completed then
-                        for _, b in ipairs(books) do
+                        for __, b in ipairs(books) do
                             if not b.completed then target = b; break end
                         end
                     end
@@ -413,7 +413,7 @@ function Browser.showSeriesView(plugin, opts)
 
     local function selectedSeries()
         local out = {}
-        for _, s in ipairs(series_list) do
+        for __, s in ipairs(series_list) do
             if selected_ids[s.id] then out[#out + 1] = s end
         end
         return out
@@ -436,7 +436,7 @@ function Browser.showSeriesView(plugin, opts)
 
     local function buildEntries()
         local entries = {}
-        for _, series in ipairs(series_list) do
+        for __, series in ipairs(series_list) do
             local dl_count = series.downloadedCount or plugin.cache:countDownloadedInSeries(series.id)
             local total_ch = tonumber(series.booksCount) or 0
             local read_ch = tonumber(series.booksReadCount) or 0
@@ -522,7 +522,7 @@ function Browser.showSeriesView(plugin, opts)
                     text = _("Select All Visible Series"),
                     callback = function()
                         UIManager:close(dlg)
-                        for _, s in ipairs(series_list) do selected_ids[s.id] = true end
+                        for __, s in ipairs(series_list) do selected_ids[s.id] = true end
                         rebuild()
                     end,
                 }}
@@ -698,7 +698,7 @@ local function showLibraries(plugin)
         plugin.cache:flush()
 
         local items = {}
-        for _, lib in ipairs(libs) do
+        for __, lib in ipairs(libs) do
             items[#items + 1] = {
                 text = lib.name,
                 library = lib,
@@ -782,7 +782,7 @@ local function showCollections(plugin)
         prefetchCovers(plugin, "collection", page.items, 9)
 
         local entries = {}
-        for _, col in ipairs(page.items) do
+        for __, col in ipairs(page.items) do
             entries[#entries + 1] = {
                 text = col.name,
                 subtitle = T(_("%1 series"), col.seriesCount or 0),
@@ -868,7 +868,7 @@ local function showReadLists(plugin)
         prefetchCovers(plugin, "readlist", page.items, 9)
 
         local entries = {}
-        for _, rl in ipairs(page.items) do
+        for __, rl in ipairs(page.items) do
             local readlist = rl
             local function openReadListBooks()
                 Trapper:wrap(function()
@@ -1166,7 +1166,7 @@ function Browser.showHub(plugin)
         },
     }
 
-    for _, it in ipairs(core_items) do
+    for __, it in ipairs(core_items) do
         items[#items + 1] = it
     end
 
@@ -1206,8 +1206,8 @@ function Browser.showHub(plugin)
         item_table = items,
         is_borderless = true,
         is_popout = false,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
+        width = Device.screen:getWidth(),
+        height = Device.screen:getHeight(),
         onMenuSelect = function(_self, item)
             if item and item.callback then
                 item.callback()

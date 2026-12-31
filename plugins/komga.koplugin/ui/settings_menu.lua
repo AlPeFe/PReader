@@ -191,7 +191,7 @@ function SettingsMenu.buildMenuTable(plugin)
         local profiles = s:getProfiles()
         local active = s:getActiveProfileName()
 
-        for _, prof in ipairs(profiles) do
+        for __, prof in ipairs(profiles) do
             local p = prof
             items[#items + 1] = {
                 text = T(_("%1 (%2)"), p.name, p.server_url),
@@ -229,7 +229,7 @@ function SettingsMenu.buildMenuTable(plugin)
 
         if #profiles > 0 then
             local del_items = {}
-            for _, prof in ipairs(profiles) do
+            for __, prof in ipairs(profiles) do
                 local p = prof
                 del_items[#del_items + 1] = {
                     text = T(_("Delete '%1'"), p.name),

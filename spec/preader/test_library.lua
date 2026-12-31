@@ -886,6 +886,16 @@ test("Static/Security: ZERO dofile(), NO top-level require('dispatcher'), & ALL 
             if not seen_function and code:match('require%s*%(?%s*["\']dispatcher["\']') then
                 error(string.format("Top-level require('dispatcher') forbidden at %s:%d (circular require risk)", rel, line_no))
             end
+            -- Verify ZERO shadowing of `local _ = ...` gettext helper inside files that bind `_`!
+            if src:find("local%s+_%s*=") then
+                if code:match("%f[%a]for%s+_%s*,")
+                    or code:match("%f[%a]for%s+[%w_]+%s*,%s*_%f[^%w_]")
+                    or (code:match("%f[%a]local%s+_%s*,") or code:match("%f[%a]local%s+[%w_]+%s*,%s*_%f[^%w_]"))
+                    or code:match("function%s*%([^%)]*%f[%w_]_%f[^%w_]")
+                then
+                    error(string.format("Shadowing gettext helper '_' at %s:%d: %s", rel, line_no, code))
+                end
+            end
             -- Also verify ZERO unprefixed collision requires to komga subdirs (common/, domain/, storage/)
             local any_req = code:match('require%s*%(?%s*["\']([^"\']+)["\']')
             if any_req and (

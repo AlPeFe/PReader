@@ -17,8 +17,24 @@ function LuaSettings:extend(o)
 end
 -- NOTE: Instances are created via open, so we do *NOT* implement a new method, to avoid confusion.
 
+--- Check whether `path` refers to a bundled static plugin `defaults.lua`
+-- (e.g. `plugins/gestures.koplugin/defaults.lua` or `plugins/hotkeys.koplugin/defaults.lua`).
+-- Rejects any path traversal or absolute paths outside bundled plugins.
+local function isBundledPluginDefaults(path)
+    if type(path) ~= "string" then
+        return false
+    end
+    if path:find("..", 1, true) then
+        return false
+    end
+    local norm = path:gsub("^%./", "")
+    return norm:match("^plugins/[%w_%-]+%.koplugin/defaults%.lua$") ~= nil
+end
+
 --- Safely load a serialized Lua table file without executing arbitrary code.
 -- Rejects binary bytecode chunks and executes inside an empty sandboxed environment.
+-- For bundled static plugin `defaults.lua` files only, exposes a strictly allowlisted
+-- `require` limited to `"device"` and `"util"` (required by gestures/hotkeys defaults).
 local function safeLoadSettingsFile(path)
     local fh = io.open(path, "rb")
     if not fh then
@@ -31,6 +47,20 @@ local function safeLoadSettingsFile(path)
         return false, "binary Lua chunks are not allowed in settings files"
     end
     local sandbox = {}
+    if isBundledPluginDefaults(path) then
+        local allowed_modules = {
+            device = true,
+            util = true,
+        }
+        sandbox.ipairs = ipairs
+        sandbox.pairs = pairs
+        sandbox.require = function(modname)
+            if type(modname) == "string" and allowed_modules[modname] then
+                return require(modname)
+            end
+            error("disallowed module in plugin defaults: " .. tostring(modname))
+        end
+    end
     local chunk, err = loadfile(path, "t", sandbox)
     if not chunk then
         return false, err

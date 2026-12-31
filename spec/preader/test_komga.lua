@@ -496,6 +496,27 @@ test("All internal plugin require() calls are strictly at top-level (PluginLoade
     p:close()
 end)
 
+test("No file binding local _ = ... shadows _ with single-underscore loop/local/param variables", function()
+    local p = io.popen("find " .. shellQuote(plugin_root) .. " -name '*.lua' | sort")
+    for path in p:lines() do
+        local fh = assert(io.open(path, "r"))
+        local content = fh:read("*a")
+        fh:close()
+        if content:find("\nlocal _%s*=") or content:find("^local _%s*=") then
+            local line_no = 0
+            for line in (content .. "\n"):gmatch("([^\n]*)\n") do
+                line_no = line_no + 1
+                assertFalse(line:find("%f[%w_]for%s+_%s*[,=]"), "Shadowed _ in for loop at " .. path .. ":" .. line_no)
+                assertFalse(line:find("%f[%w_]for%s+[%w_]+%s*,%s*_%s+in%f[%W]"), "Shadowed _ in for-in at " .. path .. ":" .. line_no)
+                assertFalse(line:find("%f[%w_]local%s+_%s*,"), "Shadowed _ in local decl at " .. path .. ":" .. line_no)
+                assertFalse(line:find("function%s*[^(]*%(%s*_%s*[,)]"), "Shadowed _ in function param at " .. path .. ":" .. line_no)
+                assertFalse(line:find("function%s*[^(]*%([^)]*,%s*_%s*[,)]"), "Shadowed _ in function param at " .. path .. ":" .. line_no)
+            end
+        end
+    end
+    p:close()
+end)
+
 --------------------------------------------------------------------------------
 -- 2. Security Tests: PathUtil, Redact, URL Encoding, TLS Defaults, Sandboxed Store
 --------------------------------------------------------------------------------

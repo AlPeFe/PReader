@@ -794,6 +794,88 @@ run_test("enhanceMangaContrastBB8: benchmark at 1072x1448 TYPE_BB8", function()
 end)
 
 --------------------------------------------------------------------------------
+-- 7b. Strict real-KOReader FFI cdata BlitBuffer regression test
+-- (FFI cdata structs THROW on indexing non-existent members like getSize/adjustSaturation/fmt/new)
+--------------------------------------------------------------------------------
+run_test("strict FFI cdata BlitBuffer structs: zero invalid-member crashes across entire KaleidoManga API", function()
+    ffi.cdef[[
+        struct TestStrictBBRGB32 {
+            unsigned int w;
+            unsigned int h;
+            size_t stride;
+            uint8_t *data;
+        };
+        struct TestStrictBB8 {
+            unsigned int w;
+            unsigned int h;
+            size_t stride;
+            uint8_t *data;
+        };
+    ]]
+    local freed_count = 0
+    local rgb32_mt = {
+        __index = {
+            getType = function() return MockBB.TYPE_BBRGB32 end,
+            free = function() freed_count = freed_count + 1 end,
+        },
+    }
+    local bb8_mt = {
+        __index = {
+            getType = function() return MockBB.TYPE_BB8 end,
+            free = function() freed_count = freed_count + 1 end,
+        },
+    }
+    local StrictRGB32 = ffi.metatype("struct TestStrictBBRGB32", rgb32_mt)
+    local StrictBB8 = ffi.metatype("struct TestStrictBB8", bb8_mt)
+
+    local w, h = 64, 64
+    local raw32 = ffi.new("uint8_t[?]", w * h * 4)
+    local cbb32 = StrictRGB32(w, h, w * 4, raw32)
+    -- Fill with white border + red center so both color & crop paths run
+    ffi.fill(raw32, w * h * 4, 245)
+    for y = 12, 51 do
+        for x = 12, 51 do
+            local idx = (y * w + x) * 4
+            raw32[idx] = 210     -- R
+            raw32[idx + 1] = 80  -- G
+            raw32[idx + 2] = 80  -- B
+            raw32[idx + 3] = 255
+        end
+    end
+
+    assert_eq(KaleidoManga.getBBByteSize(cbb32), w * h * 4, "cdata getBBByteSize works without getSize")
+    local meta = KaleidoManga.analyzeBlitBuffer(cbb32, { is_bgr = false })
+    assert_eq(meta.is_colored, true, "cdata RGB32 color detected")
+    local _, sat_applied = KaleidoManga.boostColorSaturation(cbb32, 1.35, false)
+    assert_eq(sat_applied, true, "cdata boostColorSaturation falls back cleanly to FFI loop")
+    local box32 = KaleidoManga.detectContentBBox(cbb32, { is_bgr = false, padding = 2 })
+    assert_eq(box32.cropped, true, "cdata RGB32 detectContentBBox works")
+
+    -- Compact strict cdata RGB32 -> strict cdata BB8
+    local keep_bufs = {}
+    local strict_factory = {
+        TYPE_BB8 = MockBB.TYPE_BB8,
+        TYPE_BBRGB32 = MockBB.TYPE_BBRGB32,
+        TYPE_BBRGB24 = MockBB.TYPE_BBRGB24,
+        new = function(nw, nh, fmt)
+            assert_eq(fmt, MockBB.TYPE_BB8, "factory allocates BB8")
+            local raw8 = ffi.new("uint8_t[?]", nw * nh)
+            table.insert(keep_bufs, raw8)
+            return StrictBB8(nw, nh, nw, raw8)
+        end,
+    }
+    local cbb8, bytes8 = KaleidoManga.compactRGB32ToBB8(cbb32, false, 0.65, strict_factory)
+    assert_eq(bytes8, w * h, "cdata compactRGB32ToBB8 exact 4x savings")
+    assert_eq(freed_count, 1, "cdata old RGB32 freed")
+    assert_eq(KaleidoManga.getBBByteSize(cbb8), w * h, "cdata BB8 getBBByteSize works")
+    local _, lut_ok = KaleidoManga.enhanceMangaContrastBB8(cbb8, "crisp")
+    assert_eq(lut_ok, true, "cdata BB8 enhanceMangaContrastBB8 works")
+    local box8 = KaleidoManga.detectContentBBox(cbb8, { padding = 2 })
+    assert_eq(box8.cropped, true, "cdata BB8 detectContentBBox works")
+    KaleidoManga.derainbowBB8InPlace(cbb8, 0.7)
+end)
+
+--------------------------------------------------------------------------------
 -- 8. Bidirectional Prefetch + Dual-Core Hint Burst (readerhinting.lua)
 --------------------------------------------------------------------------------
 run_test("ReaderHinting: bidirectional prefetch (page+1..+N & page-1), no_side_effects, dual-core burst", function()
@@ -1329,6 +1411,28 @@ run_test("ReaderManga: Webtoon <-> Manga Mode toggle/restore & onReaderReady aut
         rm4:onReaderReady()
         assert_eq(rm4.webtoon_mode, false, "preader_auto_webtoon=false disables auto-detection")
         global_store.preader_auto_webtoon = true
+
+        -- 5. Exercise addToMainMenu & every submenu builder / text_func (catches `_` gettext shadowing!)
+        local menu_items = {}
+        rm:addToMainMenu(menu_items)
+        assert_true(menu_items.preader_manga ~= nil, "preader_manga menu registered")
+        local sub = menu_items.preader_manga.sub_item_table
+        assert_true(type(sub) == "table" and #sub >= 10, "preader_manga has menu entries")
+        for __, entry in ipairs(sub) do
+            if type(entry.text_func) == "function" then
+                local txt = entry.text_func()
+                assert_true(type(txt) == "string" and #txt > 0, "text_func returns non-empty string")
+            end
+            if type(entry.sub_item_table) == "table" then
+                assert_true(#entry.sub_item_table >= 2, "submenu populated")
+                for __, child in ipairs(entry.sub_item_table) do
+                    assert_true(type(child.text) == "string" and #child.text > 0, "submenu item text is string")
+                    if type(child.checked_func) == "function" then
+                        child.checked_func()
+                    end
+                end
+            end
+        end
 
         -- Normal manga doc does not trigger auto-webtoon
         local cfg_norm = makeDocConfig({})

@@ -267,9 +267,7 @@ function FileManager:setupLayout()
                         book_props.has_cover = true -- to enable "Book cover" button, we do not know if cover exists
                     end
                 end
-                table.insert(buttons, {
-                    filemanagerutil.genStatusButton(doc_settings_or_file, self, close_dialog_refresh_callback),
-                })
+                table.insert(buttons, filemanagerutil.genStatusButtonsRow(doc_settings_or_file, close_dialog_refresh_callback))
                 table.insert(buttons, {}) -- separator
                 table.insert(buttons, {
                     filemanagerutil.genResetSettingsButton(doc_settings_or_file, close_dialog_refresh_callback),
@@ -546,8 +544,6 @@ function FileManager:getPlusDialogButtons()
         end
         local select_count = util.tableSize(self.selected_files)
         local actions_enabled = select_count > 0
-        local status_buttons = filemanagerutil.genMultipleStatusButtonsRow(self.selected_files,
-            close_dialog_toggle_select_mode_callback, not actions_enabled)
         title = actions_enabled and T(N_("1 file selected", "%1 files selected", select_count), select_count)
             or _("No files selected")
         buttons = {
@@ -570,7 +566,7 @@ function FileManager:getPlusDialogButtons()
                     end,
                 },
                 {
-                    text = _("Move here"),
+                    text = _("Move"),
                     enabled = actions_enabled,
                     callback = function()
                         self.cutfile = true
@@ -578,7 +574,7 @@ function FileManager:getPlusDialogButtons()
                     end,
                 },
                 {
-                    text = _("Copy here"),
+                    text = _("Copy"),
                     enabled = actions_enabled,
                     callback = function()
                         self.cutfile = false
@@ -587,8 +583,8 @@ function FileManager:getPlusDialogButtons()
                 },
             },
             {}, -- separator
-            { status_buttons[1], status_buttons[2] },
-            { status_buttons[3], status_buttons[4] },
+            filemanagerutil.genMultipleStatusButtonsRow(self.selected_files,
+                close_dialog_toggle_select_mode_callback, not actions_enabled),
             {}, -- separator
             {
                 filemanagerutil.genMultipleResetSettingsButton(self.selected_files,
@@ -599,17 +595,6 @@ function FileManager:getPlusDialogButtons()
             {
                 self.collections:genExportHighlightsButton(self.selected_files, close_dialog_callback, not actions_enabled),
                 self.collections:genBookmarkBrowserButton(self.selected_files, close_dialog_callback, not actions_enabled),
-            },
-            {}, -- separator
-            {
-                {
-                    text = _("New folder"),
-                    callback = function()
-                        UIManager:close(self.plus_dialog)
-                        self:createFolder()
-                    end,
-                },
-                self.folder_shortcuts:genShowFolderShortcutsButton(close_dialog_callback),
             },
             {}, -- separator
             {
@@ -649,12 +634,23 @@ function FileManager:getPlusDialogButtons()
                     end,
                 },
             },
+            {}, -- separator
+            {
+                {
+                    text = _("New folder"),
+                    callback = function()
+                        UIManager:close(self.plus_dialog)
+                        self:createFolder()
+                    end,
+                },
+                self.folder_shortcuts:genShowFolderShortcutsButton(close_dialog_callback),
+            },
         }
 
         local refresh_button = self.coverbrowser
             and self.coverbrowser:genMultipleRefreshBookInfoButton(close_dialog_toggle_select_mode_callback, not actions_enabled)
         if refresh_button ~= nil then
-            table.insert(buttons, 8, refresh_button) -- before 'select mode' buttons
+            table.insert(buttons, 7, refresh_button) -- before 'select mode' buttons
         end
 
     else -- no selected files
@@ -867,7 +863,6 @@ FileManager.onRefreshContent = FileManager.onRefresh
 FileManager.onBookMetadataChanged = FileManager.onRefresh
 
 function FileManager:onHome()
-    UIManager:setSuspendRepaints(false)
     if not self.file_chooser:goHome() then
         self:setHome()
     end
@@ -1414,19 +1409,19 @@ function FileManager:onShowFolderMenu()
                     local attributes = lfs.attributes(curr_path .. "/" .. f)
                     if attributes and attributes.mode == "directory" and f ~= "." and f ~= ".."
                             and self.file_chooser:show_dir(f) then
-                        table.insert(subfolders, { text = f })
+                        table.insert(subfolders, f)
                     end
                 end
             end
         end
         if #subfolders > 0 then
             if #subfolders > 1 then
-                table.sort(subfolders, BookList.getCollateSortFunc())
+                table.sort(subfolders, function(a, b) return ffiUtil.strcoll(a, b) end)
             end
             table.insert(buttons, {}) -- separator
             local prefix = (" "):rep(indent + 1) .. "└ "
             for _, f in ipairs(subfolders) do
-                table.insert(buttons, genButton(prefix .. f.text, curr_path .. "/" .. f.text))
+                table.insert(buttons, genButton(prefix .. f, curr_path .. "/" .. f))
             end
         end
     end
@@ -1450,14 +1445,13 @@ function FileManager:showSelectedFilesList()
             bidi_wrap_func = BD.filepath,
         })
     end
-    local sort_func = BookList.getCollateSortFunc()
     local function sorting(a, b)
         local a_path, a_name = util.splitFilePathName(a.text)
         local b_path, b_name = util.splitFilePathName(b.text)
         if a_path == b_path then
-            return sort_func({ text = a_name }, { text = b_name })
+            return ffiUtil.strcoll(a_name, b_name)
         end
-        return sort_func({ text = a_path }, { text = b_path })
+        return ffiUtil.strcoll(a_path, b_path)
     end
     table.sort(selected_files, sorting)
 
@@ -1709,16 +1703,6 @@ function FileManager:onSetFlatView(toggle)
     FileChooser.show_flat_view = toggle
     G_reader_settings:saveSetting("show_flat_view", toggle)
     self.file_chooser:refreshPath()
-    return true
-end
-
-function FileManager:onOpenLastDoc()
-    local last_file = G_reader_settings:readSetting("lastfile")
-    if last_file and lfs.attributes(last_file, "mode") == "file" then
-        self:openFile(last_file)
-    else
-        UIManager:show(InfoMessage:new{ text = _("Cannot open previous document") })
-    end
     return true
 end
 

@@ -15,28 +15,35 @@ local UIManager = require("ui/uimanager")
 local ffiUtil = require("ffi/util")
 local filemanagerutil = require("apps/filemanager/filemanagerutil")
 local lfs = require("libs/libkoreader-lfs")
-local Trapper = require("ui/trapper")
-local time = require("ui/time")
+local sort = require("sort")
 local util = require("util")
 local _ = require("gettext")
 local N_ = _.ngettext
 local T = ffiUtil.template
 
-local strcoll = BookList.strcoll
-
 local CloudStorage = BookList:extend{
     collates = {
         strcoll = {
             text = _("name"),
-            sort_func = BookList.getCollateSortFunc(),
+            sort_func = function(a, b)
+                return ffiUtil.strcoll(a.text, b.text)
+            end,
         },
         natural = {
             text = _("name (natural sorting)"),
-            sort_func = BookList.getCollateSortFunc("natural"),
+            sort_func = function(a, b)
+                local natsort = sort.natsort_cmp()
+                return natsort(a.text, b.text)
+            end,
         },
         type = {
             text = _("type"),
-            sort_func = BookList.getCollateSortFunc("type"),
+            sort_func = function(a, b)
+                if (a.suffix or b.suffix) and a.suffix ~= b.suffix then
+                    return ffiUtil.strcoll(a.suffix, b.suffix)
+                end
+                return ffiUtil.strcoll(a.text, b.text)
+            end,
         },
         size = {
             text = _("size"),
@@ -44,7 +51,7 @@ local CloudStorage = BookList:extend{
                 if a.filesize and b.filesize then
                     return a.filesize < b.filesize
                 end
-                return strcoll(a.text, b.text)
+                return ffiUtil.strcoll(a.text, b.text)
             end,
         },
         date = {
@@ -53,7 +60,7 @@ local CloudStorage = BookList:extend{
                 if a.modification and b.modification then
                     return a.modification > b.modification
                 end
-                return strcoll(a.text, b.text)
+                return ffiUtil.strcoll(a.text, b.text)
             end,
         },
     },
@@ -71,7 +78,7 @@ function CloudStorage:init(re_init)
         end
     end
     if re_init then
-        self.paths = {} -- list of visited urls, including the current one; used as flag that we are in cloud
+        self.paths = {}
         self:switchItemTable(self.title, self.item_table, self.item_idx, nil, "")
         self.item_idx = nil -- set item_idx before opening a server to keep the page when reopening the root list
         self.remote_selected_files = nil -- select mode off
@@ -138,7 +145,7 @@ function CloudStorage:sortItemTable(tbl, url)
             if a.is_file and b.is_file then
                 return sort_func(a, b)
             elseif a.is_folder and b.is_folder then
-                return strcoll(a.text, b.text)
+                return ffiUtil.strcoll(a.text, b.text)
             else -- folders first
                 return a.is_folder
             end
@@ -159,21 +166,23 @@ function CloudStorage:show()
     local default_server_idx = self.settings:readSetting("default_server")
     if default_server_idx then -- open default server
         self.server_idx = default_server_idx
-        self:openCloudServer(self.servers[default_server_idx].url, nil, true)
+        local url = self.servers[default_server_idx].url
+        table.insert(self.paths, { url = url })
+        self:openCloudServer(url, true)
     else -- show root list of servers
         UIManager:show(self)
     end
 end
 
-function CloudStorage:openCloudServer(url, choose_folder_callback, do_show)
+function CloudStorage:openCloudServer(url, do_show)
+    if self.caller_choose_folder_callback then
+        self.choose_folder_callback = true
+    end
     local server = self:initServer(self.server_idx)
+    url = url or server.url
     self.provider.run(function()
         local tbl = self.provider.listFolder(url, true) -- including folders
         if tbl then
-            self.choose_folder_callback = self.caller_choose_folder_callback or choose_folder_callback
-            if self.paths[#self.paths] ~= url then
-                table.insert(self.paths, url)
-            end
             if self.remote_selected_files then
                 for _, item in ipairs(tbl) do
                     if self.remote_selected_files[item.url] then
@@ -189,6 +198,8 @@ function CloudStorage:openCloudServer(url, choose_folder_callback, do_show)
                 UIManager:show(self)
             end
         else
+            table.remove(self.paths)
+            self.choose_folder_callback = nil
             if do_show then
                 -- could not show the server content; show the root list of servers
                 -- "flashui" is needed when called with wi-fi off (NetworkMgr:willRerunWhenConnected())
@@ -203,10 +214,11 @@ function CloudStorage:openCloudServer(url, choose_folder_callback, do_show)
 end
 
 function CloudStorage:onReturn()
-    if next(self.paths) then -- up one level
+    if #self.paths > 0 then
         table.remove(self.paths)
-        if next(self.paths) then
-            self:openCloudServer(self.paths[#self.paths])
+        local path = self.paths[#self.paths]
+        if path then
+            self:openCloudServer(path.url)
         else -- return to root list
             self:init(true)
         end
@@ -217,18 +229,24 @@ end
 function CloudStorage:onHoldReturn()
     if #self.paths > 1 then -- return to the server start folder
         local path = self.paths[1]
-        self.paths = { path }
-        self:openCloudServer(path)
+        if path then
+            for i = #self.paths, 2, -1 do
+                table.remove(self.paths)
+            end
+            self:openCloudServer(path.url)
+        end
     end
     return true
 end
 
 function CloudStorage:onMenuSelect(item)
     if item.server_idx then -- root list
+        table.insert(self.paths, { url = item.url })
         self.item_idx = item.idx
         self.server_idx = item.server_idx
-        self:openCloudServer(item.url)
+        self:openCloudServer()
     elseif item.is_folder then
+        table.insert(self.paths, { url = item.url })
         self:openCloudServer(item.url)
     elseif item.is_file and not self.choose_folder_callback then
         if self.remote_selected_files then
@@ -542,7 +560,7 @@ function CloudStorage:showPlusRootDialog()
         })
     end
     if #buttons > 1 then
-        table.sort(buttons, function(a, b) return strcoll(a[1].text, b[1].text) end)
+        table.sort(buttons, function(a, b) return ffiUtil.strcoll(a[1].text, b[1].text) end)
     end
     table.insert(buttons, {}) -- separator
     table.insert(buttons, {
@@ -576,7 +594,7 @@ function CloudStorage:showPlusRootDialog()
 end
 
 function CloudStorage:showPlusCloudDialog()
-    local url = self.paths[#self.paths]
+    local url = self.paths[#self.paths].url
     local plus_cloud_dialog
     plus_cloud_dialog = ButtonDialog:new{
         buttons = {
@@ -663,36 +681,18 @@ end
 function CloudStorage:showFileDownloadDialog(item)
     if self.provider.downloadFile == nil then return end
     local function startDownloadFile(unit_item, local_path)
-        Trapper:wrap(function ()
-            local co = coroutine.running()
-            local cancelled = false
-            local progressbar_dialog = ProgressbarDialog:new{
-                title = _("Downloading…"),
-                subtitle = unit_item.text,
-                progress_max = unit_item.filesize,
-                refresh_time_seconds = 0.5,
-                cancel_callback = function() cancelled = true end,
-                cancel_confirm_text = _("Continue download?"),
-            }
-            progressbar_dialog:show()
-            UIManager:scheduleIn(0.05, function() coroutine.resume(co) end)
-            coroutine.yield()
-            local time_prev = time.now()
+        local progressbar_dialog = ProgressbarDialog:new{
+            title = _("Downloading…"),
+            subtitle = unit_item.text,
+            progress_max = unit_item.filesize,
+        }
+        UIManager:scheduleIn(1, function()
             local progress_callback = function(progress)
-                if cancelled then return false end
-                if time.to_ms(time.since(time_prev)) > 200 then
-                    time_prev = time.now()
-                    progressbar_dialog:reportProgress(progress)
-                    UIManager:drainInput()
-                end
-                return true
+                progressbar_dialog:reportProgress(progress)
             end
             local code = self.provider.downloadFile(unit_item.url, local_path, progress_callback)
             progressbar_dialog:close()
-            if cancelled then
-                os.remove(local_path)
-                UIManager:show(InfoMessage:new{ text = _("Download cancelled.") })
-            elseif code == 200 then
+            if code == 200 then
                 local text = T(_("File saved to:\n%1"), BD.filepath(local_path))
                 if DocumentRegistry:hasProvider(local_path) then
                     UIManager:show(ConfirmBox:new{
@@ -709,6 +709,7 @@ function CloudStorage:showFileDownloadDialog(item)
                 UIManager:show(InfoMessage:new{ text = T(_("Could not save file to:\n%1"), BD.filepath(local_path)) })
             end
         end)
+        progressbar_dialog:show()
     end
 
     local function createTitle(filename_orig, filesize, filename, path) -- title for ButtonDialog
@@ -717,7 +718,7 @@ function CloudStorage:showFileDownloadDialog(item)
             filename_orig, filesize_str, filename, BD.dirpath(path))
     end
 
-    local download_dir = self._manager:getDownloadDir()
+    local download_dir = self.settings:readSetting("download_dir") or G_reader_settings:readSetting("lastdir")
     local filename_orig = item.text
     local filename = filename_orig
     local filesize = item.filesize
@@ -826,42 +827,26 @@ function CloudStorage:showFileUploadDialog(url)
                 self.settings:saveSetting("upload_dir", new_path)
                 self._manager.updated = true
             end
-            Trapper:wrap(function()
-                local co = coroutine.running()
-                local cancelled = false
-                local progressbar_dialog = ProgressbarDialog:new{
-                    title = _("Uploading…"),
-                    subtitle = file_path:gsub(".*/", ""),
-                    progress_max = lfs.attributes(file_path, "size"),
-                    refresh_time_seconds = 0.5,
-                    cancel_callback = function() cancelled = true end,
-                    cancel_confirm_text = _("Continue upload?"),
-                }
-                progressbar_dialog:show()
-                UIManager:scheduleIn(0.05, function() coroutine.resume(co) end)
-                coroutine.yield()
-                local time_prev = time.now()
-                local progress_callback = function(progress)
-                    if cancelled then return false end
-                    if time.to_ms(time.since(time_prev)) > 200 then
-                        time_prev = time.now()
-                        progressbar_dialog:reportProgress(progress)
-                        UIManager:drainInput()
+            if lfs.attributes(file_path, "size") > 157286400 then
+                UIManager:show(InfoMessage:new{ text = _("File size must be less than 150 MB.") })
+            else
+                UIManager:nextTick(function()
+                    UIManager:show(InfoMessage:new{
+                        text = _("Uploading…"),
+                        timeout = 1,
+                    })
+                end)
+                UIManager:tickAfterNext(function()
+                    local url_base = url ~= "/" and url or ""
+                    local code = self.provider.uploadFile(url_base, file_path)
+                    if code == 200 then
+                        self:openCloudServer(url)
+                        UIManager:show(InfoMessage:new{ text = T(_("File uploaded:\n%1"), BD.filepath(file_path)) })
+                    else
+                        UIManager:show(InfoMessage:new{ text = T(_("Could not upload file:\n%1"), BD.filepath(file_path)) })
                     end
-                    return true
-                end
-                local url_base = url ~= "/" and url or ""
-                local code = self.provider.uploadFile(url_base, file_path, nil, true, progress_callback)
-                progressbar_dialog:close()
-                if cancelled then
-                    UIManager:show(InfoMessage:new{ text = _("Upload cancelled.") })
-                elseif code == 200 then
-                    self:openCloudServer(url)
-                    UIManager:show(InfoMessage:new{ text = T(_("File uploaded:\n%1"), BD.filepath(file_path)) })
-                else
-                    UIManager:show(InfoMessage:new{ text = T(_("Could not upload file:\n%1"), BD.filepath(file_path)) })
-                end
-            end)
+                end)
+            end
         end,
     })
 end
@@ -874,6 +859,7 @@ function CloudStorage:showSelectedFilesUploadDialog(url)
         ok_text = _("Upload"),
         ok_callback = function()
             local url_base = url ~= "/" and url or ""
+            local Trapper = require("ui/trapper")
             Trapper:wrap(function()
                 Trapper:setPausedText("Upload paused.\nDo you want to continue or abort uploading files?")
                 local proccessed_files, success_files, unsuccess_files = 0, 0, 0
@@ -934,6 +920,7 @@ function CloudStorage:showFolderCreateDialog(url)
                         if ok then
                             if check_button_enter_folder.checked then
                                 url = url_base .. "/" .. folder_name
+                                table.insert(self.paths, { url = url })
                             end
                             self:openCloudServer(url)
                         else
@@ -961,6 +948,7 @@ function CloudStorage:showSelectedFilesDeleteDialog()
         text = T(N_("Delete 1 file?", "Delete %1 files?", files_nb), files_nb),
         ok_text = _("Delete"),
         ok_callback = function()
+            local Trapper = require("ui/trapper")
             Trapper:wrap(function()
                 Trapper:setPausedText("Deleting paused.\nDo you want to continue or abort deleting files?")
                 local proccessed_files, success_files, unsuccess_files = 0, 0, 0
@@ -983,7 +971,7 @@ function CloudStorage:showSelectedFilesDeleteDialog()
                     if not next(files) then
                         self:toggleSelectMode() -- turn off
                     end
-                    self:openCloudServer(self.paths[#self.paths]) -- refresh
+                    self:openCloudServer(self.paths[#self.paths].url)
                 end
                 local text = T(N_("Deleted 1 file.", "Deleted %1 files.", success_files), success_files)
                 if unsuccess_files > 0 then
@@ -999,7 +987,7 @@ end
 function CloudStorage:showSelectedFilesDownloadDialog()
     local files = self.remote_selected_files
     local files_nb = util.tableSize(files)
-    local download_dir = self._manager:getDownloadDir()
+    local download_dir = self.settings:readSetting("download_dir") or G_reader_settings:readSetting("lastdir")
     local local_path = (download_dir ~= "/" and download_dir or "") .. "/"
     UIManager:show(MultiConfirmBox:new{
         text = T(N_("Download 1 file?", "Download %1 files?", files_nb), files_nb) .. "\n" ..
@@ -1021,6 +1009,7 @@ function CloudStorage:showSelectedFilesDownloadDialog()
         end,
         choice2_text = _("Download"),
         choice2_callback = function()
+            local Trapper = require("ui/trapper")
             Trapper:wrap(function()
                 Trapper:setPausedText("Downloading paused.\nDo you want to continue or abort downloading files?")
                 local proccessed_files, success_files, unsuccess_files = 0, 0, 0
@@ -1044,7 +1033,7 @@ function CloudStorage:showSelectedFilesDownloadDialog()
                     if not next(files) then
                         self:toggleSelectMode() -- turn off
                     end
-                    self:openCloudServer(self.paths[#self.paths]) -- refresh
+                    self:openCloudServer(self.paths[#self.paths].url)
                 end
                 local text = T(N_("Downloaded 1 file.", "Downloaded %1 files.", success_files), success_files)
                 if unsuccess_files > 0 then
@@ -1072,14 +1061,15 @@ function CloudStorage:showSyncSettingsDialog(item)
                     text = _("Choose remote folder"),
                     callback = function()
                         UIManager:close(sync_dialog)
-                        local choose_folder_callback = function(path)
+                        self.choose_folder_callback = function(path)
                             server.sync_source_folder = path
                             self._manager.updated = true
                             self:showSyncSettingsDialog(item)
                         end
+                        table.insert(self.paths, { url = item.url })
                         self.item_idx = item.idx
                         self.server_idx = item.server_idx
-                        self:openCloudServer(item.url, choose_folder_callback)
+                        self:openCloudServer()
                     end,
                 },
             },
@@ -1108,6 +1098,7 @@ end
 function CloudStorage:syncCloud(item)
     local server = self:initServer(item.server_idx)
     self.provider.run(function()
+        local Trapper = require("ui/trapper")
         Trapper:wrap(function()
             Trapper:setPausedText("Download paused.\nDo you want to continue or abort downloading files?")
             Trapper:info(_("Retrieving files…"))

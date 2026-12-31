@@ -550,7 +550,7 @@ end
 
 function ReaderManga:_buildDerainbowSubmenu()
     local items = {}
-    for _, mode in ipairs(self.DERAINBOW_MODES) do
+    for __, mode in ipairs(self.DERAINBOW_MODES) do
         table.insert(items, {
             text = _(self.DERAINBOW_LABELS[mode]),
             checked_func = function()
@@ -567,7 +567,7 @@ end
 
 function ReaderManga:_buildContrastSubmenu()
     local items = {}
-    for _, preset in ipairs(self.CONTRAST_PRESETS) do
+    for __, preset in ipairs(self.CONTRAST_PRESETS) do
         local label = (preset == KaleidoManga.DEFAULT_CONTRAST_PRESET)
             and (_(self.CONTRAST_LABELS[preset]) .. " (" .. _("Default") .. ")")
             or _(self.CONTRAST_LABELS[preset])
@@ -587,7 +587,7 @@ end
 
 function ReaderManga:_buildSpreadModeSubmenu()
     local items = {}
-    for _, mode in ipairs(self.SPREAD_MODES) do
+    for __, mode in ipairs(self.SPREAD_MODES) do
         local label = (mode == "split")
             and _("Split wide spreads in Portrait (Default)")
             or _("Auto-rotate wide spreads to Landscape")
@@ -607,7 +607,7 @@ end
 
 function ReaderManga:_buildSaturationSubmenu()
     local items = {}
-    for _, factor in ipairs(self.SATURATION_PRESETS) do
+    for __, factor in ipairs(self.SATURATION_PRESETS) do
         local label = (factor == 1.0)
             and _("1.00× (Original)")
             or string.format("%.2f×%s", factor, factor == KaleidoManga.DEFAULT_SATURATION_BOOST and " (" .. _("Default") .. ")" or "")

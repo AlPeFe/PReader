@@ -114,7 +114,7 @@ function VisualLibrary:scanLibraryAsync(on_done)
         local stats = self:scanLibrarySync(function(count)
             Trapper:info(string.format("%s (%d)", _("Scanning library…"), count))
         end)
-        local _, series_cards, book_cards = self.index:getCatalog({
+        local __, series_cards, book_cards = self.index:getCatalog({
             fuzzy_grouping = self.settings:get("fuzzy_grouping", true),
             force = true,
         })

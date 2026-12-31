@@ -317,7 +317,7 @@ function KomgaListMenu:_recalculateDimen()
     available_height = available_height - Screen:scaleBySize(8)
 
     local has_covers = false
-    for _, item in ipairs(self.item_table or {}) do
+    for __, item in ipairs(self.item_table or {}) do
         if item.cover_id then
             has_covers = true
             break

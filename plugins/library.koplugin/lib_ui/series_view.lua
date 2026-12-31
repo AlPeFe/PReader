@@ -92,7 +92,7 @@ function SeriesView.show(plugin, card, on_close_refresh)
 
         local entries = {}
         local auto_covers = plugin.settings:get("auto_extract_covers", true)
-        for _, it in ipairs(ordered) do
+        for __, it in ipairs(ordered) do
             local item = it
             local badge_text, inverted = chapterStatusBadge(item)
             local short_lbl = (item.order and item.order.short_label) or item.filename

@@ -91,7 +91,7 @@ function SettingsMenu.showFolderManagerDialog(plugin, on_changed)
     local dlg
     local buttons = {}
 
-    for _, f in ipairs(folders) do
+    for __, f in ipairs(folders) do
         local folder = f
         buttons[#buttons + 1] = {{
             text = string.format("%s  [%s]\n%s", folder.label, kindLabel(folder.kind), folder.path),
@@ -186,7 +186,7 @@ function SettingsMenu.buildMenuTable(plugin)
     local function buildFoldersSubMenu()
         local items = {}
         local folders = s:getFolders()
-        for _, f in ipairs(folders) do
+        for __, f in ipairs(folders) do
             local folder = f
             items[#items + 1] = {
                 text = string.format("%s [%s]", folder.label, kindLabel(folder.kind)),

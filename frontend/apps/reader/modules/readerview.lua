@@ -56,7 +56,6 @@ local ReaderView = OverlapGroup:extend{
     emitHintPageEvent = nil,
 
     -- visible area within current viewing page
-    -- NOTE: changes to this and page_area must publish ViewRecalculate.
     visible_area = nil,
     -- dimen for current viewing page
     page_area = nil,
@@ -308,12 +307,6 @@ function ReaderView:paintTo(bb, x, y)
             end
         elseif self.document.hw_dithering then
             self.dialog.dithered = true
-            -- On Kaleido panels, a dithered full refresh uses the flashing color waveform mode (GCC16),
-            -- so request one the first time we paint a new page, like for CRe pages with images (but not in continuous view).
-            if Device:hasKaleidoWfm() and Screen:isColorEnabled() and not self.page_scroll
-                    and self.state.drawn == false and G_reader_settings:nilOrTrue("refresh_on_pages_with_images") then
-                UIManager:setDirty(nil, "full")
-            end
         end
     else
         -- Whereas for CRe,
@@ -561,7 +554,7 @@ end
 function ReaderView:drawTempHighlight(bb, x, y)
     local color = self.highlight.saved_drawer ~= "invert"
         and G_reader_settings:isTrue("highlight_selection_use_highlight_color")
-        and self.ui.highlight:getHighlightColor(self.highlight.saved_color) or nil
+        and Blitbuffer.colorFromName(self.highlight.saved_color) or nil
     for page, boxes in pairs(self.highlight.temp) do
         for i = 1, #boxes do
             local rect = self:pageToScreenTransform(page, boxes[i])
@@ -608,7 +601,7 @@ function ReaderView:drawPageSavedHighlight(bb, x, y)
                 local boxes = self.document:getPageBoxesFromPositions(page, item.pos0, item.pos1)
                 if boxes then
                     local drawer = item.drawer
-                    local color = self.ui.highlight:getHighlightColor(item.color)
+                    local color = item.color and Blitbuffer.colorFromName(item.color)
                     if not colorful and color and not Blitbuffer.isColor8(color) then
                         colorful = true
                     end
@@ -676,12 +669,12 @@ function ReaderView:drawXPointerSavedHighlight(bb, x, y)
                 -- first check if this item is on current page
                 local start_pos = self.document:getPosFromXPointer(item.pos0)
                 if start_pos > cur_view_bottom then break end -- this and all next highlights are after the current page
-                local end_pos = select(3, self.document:getPosFromXPointer(item.pos1)) -- use xp rect bottom
+                local end_pos = self.document:getPosFromXPointer(item.pos1)
                 if end_pos >= cur_view_top then
                     local boxes = self.document:getScreenBoxesFromPositions(item.pos0, item.pos1, true) -- get_segments=true
                     if boxes then
                         local drawer = item.drawer
-                        local color = self.ui.highlight:getHighlightColor(item.color)
+                        local color = item.color and Blitbuffer.colorFromName(item.color)
                         if not colorful and color and not Blitbuffer.isColor8(color) then
                             colorful = true
                         end
@@ -721,17 +714,13 @@ function ReaderView:drawHighlightRect(bb, _x, _y, rect, drawer, color, draw_note
             y = y + math.ceil((rect.h - h) / 2)
         end
     end
-    local is_gray = not color or Blitbuffer.isColor8(color)
     if drawer == "lighten" then
         local lighten_factor = self.highlight.temp and next(self.highlight.temp)
             and (G_reader_settings:readSetting("highlight_selection_lighten_factor") or 0.2) or self.highlight.lighten_factor
-        if is_gray then
+        if not color then
             bb:darkenRect(x, y, w, h, lighten_factor)
         else
             if bb:getInverse() == 1 then
-                if G_reader_settings:isTrue("highlight_selection_invert_highlight_color") then
-                    color = color:invert()
-                end
                 -- MUL doesn't really work on a black background, so, switch to OVER if we're in software nightmode...
                 -- NOTE: If we do *not* invert the color here, it *will* get inverted by the blitter given that the target bb is inverted.
                 --       While not particularly pretty, this (roughly) matches with hardware nightmode, *and* how MuPDF renders highlights...
@@ -743,7 +732,7 @@ function ReaderView:drawHighlightRect(bb, _x, _y, rect, drawer, color, draw_note
             end
         end
     elseif drawer == "underscore" then
-        if is_gray then
+        if not color then
             color = Blitbuffer.COLOR_GRAY_4
         end
         if Blitbuffer.isColor8(color) then
@@ -752,7 +741,7 @@ function ReaderView:drawHighlightRect(bb, _x, _y, rect, drawer, color, draw_note
             bb:paintRectRGB32(x, y + h - 1, w, Size.line.thick, Screen.night_mode and color:invert() or color)
         end
     elseif drawer == "strikeout" then
-        if is_gray then
+        if not color then
             color = Blitbuffer.COLOR_BLACK
         end
         local line_y = y + math.floor(h / 2) + 1
@@ -768,6 +757,7 @@ function ReaderView:drawHighlightRect(bb, _x, _y, rect, drawer, color, draw_note
         bb:invertRect(x, y, w, h)
     end
     if self.highlight.note_mark ~= nil and draw_note_mark ~= nil then
+        color = color or Blitbuffer.COLOR_BLACK
         if self.highlight.note_mark == "underline" then
             -- With most annotation styles, we'd risk making this invisible if we used the same color,
             -- so, always draw this in black.
@@ -782,8 +772,8 @@ function ReaderView:drawHighlightRect(bb, _x, _y, rect, drawer, color, draw_note
                 note_mark_pos_x = self.note_mark_pos_x2
             end
             if self.highlight.note_mark == "sideline" then
-                if is_gray then
-                    bb:paintRect(note_mark_pos_x, y, self.note_mark_line_w, rect.h, Blitbuffer.COLOR_BLACK)
+                if Blitbuffer.isColor8(color) then
+                    bb:paintRect(note_mark_pos_x, y, self.note_mark_line_w, rect.h, color)
                 else
                     bb:paintRectRGB32(note_mark_pos_x, y, self.note_mark_line_w, rect.h, Screen.night_mode and color:invert() or color)
                 end
@@ -955,7 +945,6 @@ function ReaderView:restoreViewContext(ctx)
             self.state = ctx[1]
             self.visible_area = ctx[2]
             self.page_area = ctx[3]
-            self.ui:handleEvent(Event:new("ViewRecalculate", self.visible_area, self.page_area))
             return true
         end
     end
@@ -976,13 +965,14 @@ function ReaderView:drawSpreadIndicator(bb, x, y, text)
     end
     local widget = self._spread_indicator_widget
     if not widget then return end
+    local sz = widget:getSize()
     local pad_x = Screen:scaleBySize(6)
     local pad_y = Screen:scaleBySize(3)
     local margin = Screen:scaleBySize(8)
-    local box_w = widget:getWidth() + pad_x * 2
-    local box_h = widget:getHeight() + pad_y * 2
-    local bx = math.max(x, x + self.dimen.w - box_w - margin)
-    local by = y + margin
+    local box_w = math.floor(sz.w + pad_x * 2)
+    local box_h = math.floor(sz.h + pad_y * 2)
+    local bx = math.floor(math.max(x, x + self.dimen.w - box_w - margin))
+    local by = math.floor(y + margin)
     bb:paintRect(bx, by, box_w, box_h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(bx, by, box_w, box_h, 1, Blitbuffer.COLOR_BLACK, 0)
     widget:paintTo(bb, bx + pad_x, by + pad_y)
@@ -1088,9 +1078,7 @@ function ReaderView:onReadSettings(config)
     else
         self.invert_ui_layout = G_reader_settings:isTrue("invert_ui_layout")
     end
-    if self.invert_ui_layout then
-        self.footer:invertProgressBar(true)
-    end
+    self.footer:invertProgressBar(self.invert_ui_layout)
     self.page_overlap_enable = config:isTrue("show_overlap_enable") or G_reader_settings:isTrue("page_overlap_enable") or G_defaults:readSetting("DSHOWOVERLAP")
     self.page_overlap_style = config:readSetting("page_overlap_style") or G_reader_settings:readSetting("page_overlap_style") or "dim"
     self.page_gap.height = Screen:scaleBySize(config:readSetting("kopt_page_gap_height")
@@ -1156,33 +1144,34 @@ function ReaderView:onTogglePageChangeAnimation()
     G_reader_settings:flipNilOrFalse("swipe_animations")
 end
 
-function ReaderView:onReaderFooterVisibilityChange(force)
+function ReaderView:onReaderFooterVisibilityChange()
     -- Don't bother ReaderRolling with this nonsense, the footer's height is NOT handled via visible_area there ;)
     if self.ui.paging and self.state.page then
-        -- We don't need to do anything if reclaim is enabled (unless forced, e.g. reclaim_height changed) ;).
-        if force or not self.footer.settings.reclaim_height then
+        -- We don't need to do anything if reclaim is enabled ;).
+        if not self.footer.settings.reclaim_height then
             -- NOTE: Without reclaim, toggling the footer affects the available area,
             --       so we need to recompute the full layout.
             -- NOTE: ReaderView:recalculate will snap visible_area to page_area edges (depending on zoom direction).
             --       We don't actually want to move here, so save & restore our current visible_area *coordinates*...
-            local x, y, old_h = self.visible_area.x, self.visible_area.y, self.visible_area.h
-            -- Call setZoom directly instead of SetDimensions so ReaderMenu does not close and reopen open menus.
-            self.ui.zooming:setZoom()
+            local x, y = self.visible_area.x, self.visible_area.y
+            self.ui:handleEvent(Event:new("SetDimensions", Screen:getSize()))
             self.visible_area.x = x
             self.visible_area.y = y
-            if not self.page_scroll then
-                self.ui:handleEvent(Event:new("ViewRecalculate", self.visible_area, self.page_area))
-            end
 
             -- Now, for scroll mode, ReaderView:recalculate does *not* affect any of the actual page_states,
-            -- so regenerate them from the top page for the new visible_area height.
-            if self.page_scroll and self.page_states[1] and self.visible_area.h ~= old_h then
-                local blank_area = self.visible_area:copy()
-                self.page_states = self.ui.paging:genPageStatesFromTop(
-                    self.page_states[1], blank_area, Geom:new())
-                local bottom_page = self.page_states[#self.page_states].page
-                if bottom_page ~= self.ui.paging.current_page then
-                    self.ui.paging:_gotoPage(bottom_page, "scrolling")
+            -- so we'll fudge the bottom page's visible area ourselves,
+            -- so as not to leave a blank area behind the footer when hiding it...
+            -- This might cause the next scroll to scroll a footer height's *less* than expected,
+            -- but that should be hardly noticeable, and since we scroll less, it won't skip over anything.
+            if self.page_scroll then
+                local bottom_page = self.page_states[#self.page_states]
+                -- Not sure if this can ever be `nil`...
+                if bottom_page then
+                    if self.footer_visible then
+                        bottom_page.visible_area.h = bottom_page.visible_area.h - self.footer:getHeight()
+                    else
+                        bottom_page.visible_area.h = bottom_page.visible_area.h + self.footer:getHeight()
+                    end
                 end
             end
         end
@@ -1460,7 +1449,6 @@ function ReaderView:onToggleReadingOrder(toggle)
         local is_rtl = self.inverse_reading_order ~= BD.mirroredUILayout() -- mirrored reading
         Notification:notify(is_rtl and _("RTL page turning.") or _("LTR page turning."))
     end
-    self.footer:maybeUpdateFooter({ "page_turning_inverted" })
     return true
 end
 

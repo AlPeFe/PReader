@@ -68,7 +68,7 @@ function QueueDialog.show(plugin)
             items[1] = { text = _("Download queue is empty.") }
             return items
         end
-        for _, it in ipairs(q_items) do
+        for __, it in ipairs(q_items) do
             local label = string.format("[%s] %s #%s",
                 it.series_title ~= "" and it.series_title or "?",
                 it.title ~= "" and it.title or _("Chapter"),

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Package and verify ready-to-install PReader Kobo Clara Colour ZIP bundles.
 
-Overlays PReader's Lua frontend, bundled komga.koplugin, Kobo Clara Colour
-Kaleido 3 engine, security fixes, branding assets, NickelMenu config, and
-KFMon config onto upstream KOReader's prebuilt ARM Kobo binary zip
-(`koreader-kobo-*.zip` or `koreader-kobov5-*.zip`).
+Overlays ONLY PReader's explicit manifest of modified/added Lua files, bundled
+plugins (`komga.koplugin`, `library.koplugin`), Kobo Clara Colour Kaleido 3
+engine, security fixes, branding assets, NickelMenu config, and KFMon config
+onto upstream KOReader v2026.07.1's prebuilt ARM Kobo binary zip
+(`koreader-kobo-*.zip` or `koreader-kobov5-*.zip`) — leaving all untouched
+upstream Lua files 100% ABI-matched to the bundled C/C++ libraries.
 """
 
 import argparse
@@ -21,16 +23,57 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 
-OVERLAY_ROOT_FILES = [
+# Explicit manifest of PReader's modified/added individual files.
+# Never blindly overwrite untouched upstream frontend/ files (preserves 100% ABI match with v2026.07.1 .so binaries).
+PREADER_OVERLAY_FILES = [
+    # Root files
     "reader.lua",
     "defaults.lua",
     "README.md",
+    # Core frontend & security/i18n modules
+    "frontend/gettext.lua",
+    "frontend/httpasync.lua",
+    "frontend/luasettings.lua",
+    "frontend/pluginloader.lua",
+    "frontend/socketutil.lua",
+    "frontend/device/generic/device.lua",
+    # Kaleido 3 & Manga / Webtoon engine
+    "frontend/document/doccache.lua",
+    "frontend/document/document.lua",
+    "frontend/ui/kaleido_manga.lua",
+    "frontend/ui/preader_i18n.lua",
+    "frontend/ui/otamanager.lua",
+    "frontend/ui/quickstart.lua",
+    "frontend/ui/elements/common_exit_menu_table.lua",
+    "frontend/ui/elements/common_info_menu_table.lua",
+    "frontend/ui/elements/filemanager_menu_order.lua",
+    "frontend/ui/elements/reader_menu_order.lua",
+    # FileManager & Reader modules
+    "frontend/apps/filemanager/filemanager.lua",
+    "frontend/apps/filemanager/filemanagerutil.lua",
+    "frontend/apps/reader/readerui.lua",
+    "frontend/apps/reader/modules/readerback.lua",
+    "frontend/apps/reader/modules/readerdictionary.lua",
+    "frontend/apps/reader/modules/readerfooter.lua",
+    "frontend/apps/reader/modules/readerhighlight.lua",
+    "frontend/apps/reader/modules/readerhinting.lua",
+    "frontend/apps/reader/modules/readermanga.lua",
+    "frontend/apps/reader/modules/readerpaging.lua",
+    "frontend/apps/reader/modules/readerview.lua",
+    "frontend/apps/reader/modules/readerzooming.lua",
+    # Hardened upstream plugins
+    "plugins/archiveviewer.koplugin/main.lua",
+    "plugins/cloudstorage.koplugin/cloudstorage.lua",
+    "plugins/httpinspector.koplugin/main.lua",
+    # PReader branding icons
+    "resources/koreader.png",
+    "resources/koreader.svg",
 ]
 
-OVERLAY_DIRS = [
-    "frontend",
-    "plugins",
-    "resources",
+# Full PReader-owned plugin directories overlaid cleanly as a tree
+PREADER_OVERLAY_PLUGIN_DIRS = [
+    "plugins/komga.koplugin",
+    "plugins/library.koplugin",
 ]
 
 KOBO_SCRIPT_FILES = [
@@ -138,6 +181,41 @@ def copy_tree_overlay(src: Path, dst: Path) -> int:
             shutil.copy2(sfile, dfile)
             count += 1
     return count
+
+
+def apply_preader_overlay(repo_dir: Path, app_dir: Path, include_kobo_scripts: bool = True) -> int:
+    """Apply ONLY PReader's explicit manifest of modified/added files onto an extracted KOReader dir."""
+    overlaid = 0
+    for rel_file in PREADER_OVERLAY_FILES:
+        src_f = repo_dir / rel_file
+        if not src_f.is_file():
+            raise FileNotFoundError(f"Expected PReader overlay file missing: {src_f}")
+        dst_f = app_dir / rel_file
+        dst_f.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src_f, dst_f)
+        overlaid += 1
+
+    for rel_dir in PREADER_OVERLAY_PLUGIN_DIRS:
+        src_d = repo_dir / rel_dir
+        if not src_d.is_dir():
+            raise FileNotFoundError(f"Expected PReader plugin directory missing: {src_d}")
+        overlaid += copy_tree_overlay(src_d, app_dir / rel_dir)
+
+    if include_kobo_scripts:
+        kobo_plat = repo_dir / "platform" / "kobo"
+        for script_name in KOBO_SCRIPT_FILES:
+            src_s = kobo_plat / script_name
+            if src_s.is_file():
+                dst_s = app_dir / script_name
+                shutil.copy2(src_s, dst_s)
+                os.chmod(dst_s, 0o755)
+                overlaid += 1
+
+    reader_lua = app_dir / "reader.lua"
+    if reader_lua.is_file():
+        os.chmod(reader_lua, 0o755)
+
+    return overlaid
 
 
 def adapt_launcher_config(text: str, install_folder: str) -> str:
@@ -272,30 +350,11 @@ def build_package(
         if install_folder != "koreader":
             shutil.move(str(base_app_dir), str(app_dir))
 
-        # 2. Overlay PReader Lua frontend, plugins, resources, and root files
-        overlaid = 0
-        for rel_file in OVERLAY_ROOT_FILES:
-            src_f = repo_dir / rel_file
-            if src_f.is_file():
-                shutil.copy2(src_f, app_dir / rel_file)
-                overlaid += 1
+        # 2. Overlay ONLY PReader's explicit manifest + bundled plugins + Kobo scripts
+        overlaid = apply_preader_overlay(repo_dir, app_dir, include_kobo_scripts=True)
 
-        for rel_dir in OVERLAY_DIRS:
-            src_d = repo_dir / rel_dir
-            if src_d.is_dir():
-                overlaid += copy_tree_overlay(src_d, app_dir / rel_dir)
-
-        # 3. Overlay Kobo launcher scripts with executable bits
+        # 3. Copy Kobo KFMon icon, NickelMenu config, and KFMon config at package root
         kobo_plat = repo_dir / "platform" / "kobo"
-        for script_name in KOBO_SCRIPT_FILES:
-            src_s = kobo_plat / script_name
-            if src_s.is_file():
-                dst_s = app_dir / script_name
-                shutil.copy2(src_s, dst_s)
-                os.chmod(dst_s, 0o755)
-                overlaid += 1
-
-        # 4. Copy Kobo KFMon icon, NickelMenu config, and KFMon config at package root
         kobo_icon = kobo_plat / "koreader.png"
         if kobo_icon.is_file():
             shutil.copy2(kobo_icon, stage / "preader.png")
@@ -313,16 +372,11 @@ def build_package(
             kfmon_text = adapt_launcher_config(kfmon_cfg.read_text(encoding="utf-8"), install_folder)
             (kfmon_dir / "preader.ini").write_text(kfmon_text, encoding="utf-8")
 
-        # 5. Update git-rev & remove stale OTA index so upstream OTA cannot interfere
+        # 4. Update git-rev (KOReader vYYYY.MM compatible)
         git_rev = get_git_rev(repo_dir, target_suffix)
         (app_dir / "git-rev").write_text(git_rev + "\n", encoding="utf-8")
 
-        # Ensure reader.lua is executable
-        reader_lua = app_dir / "reader.lua"
-        if reader_lua.is_file():
-            os.chmod(reader_lua, 0o755)
-
-        # 6. Write output zip preserving Unix executable permissions
+        # 5. Write output zip preserving Unix executable permissions
         out_zip.parent.mkdir(parents=True, exist_ok=True)
         total_entries = 0
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as out_zf:
@@ -340,7 +394,7 @@ def build_package(
                         out_zf.writestr(zi, fh.read())
                     total_entries += 1
 
-    # 7. Built-in post-build integrity self-check & SHA256 output
+    # 6. Built-in post-build integrity self-check & SHA256 output
     result = verify_package(out_zip, install_folder=install_folder)
     digest = result["sha256"]
 
@@ -357,23 +411,29 @@ def build_package(
 
 
 def run_repo_self_test(repo_dir: Path) -> None:
-    """Synthetic CI self-test: verifies side-by-side build, drop-in build, and Zip Slip rejection."""
+    """Synthetic CI self-test: verifies side-by-side build, drop-in build, untouched-file preservation, and Zip Slip rejection."""
     with tempfile.TemporaryDirectory(prefix="preader_selftest_") as tmp:
         tmp_path = Path(tmp)
 
-        # Create minimal valid base Kobo zip
+        # Create minimal valid base Kobo zip including an untouched upstream file sentinel
+        sentinel_content = b"-- UPSTREAM_V2026_07_1_CREDOCUMENT_SENTINEL\nreturn {}\n"
         base_zip = tmp_path / "base-kobo.zip"
         with zipfile.ZipFile(base_zip, "w") as zf:
             zf.writestr("koreader/data/ca-bundle.crt", "-----BEGIN CERTIFICATE-----\nDUMMY\n-----END CERTIFICATE-----\n")
+            zf.writestr("koreader/frontend/document/credocument.lua", sentinel_content)
             zi = zipfile.ZipInfo("koreader/luajit")
             zi.external_attr = (0o755 | stat.S_IFREG) << 16
             zf.writestr(zi, b"ELF_STUB")
 
-        # 1. Build & verify side-by-side mode
+        # 1. Build & verify side-by-side mode (and verify untouched upstream credocument.lua was NOT overwritten!)
         out_sbs = tmp_path / "preader-sbs.zip"
         res_sbs = build_package(repo_dir, base_zip, out_sbs, "kobo", "preader")
         assert res_sbs["install_folder"] == "preader"
         assert Path(f"{out_sbs}.sha256").is_file()
+        with zipfile.ZipFile(out_sbs, "r") as zf:
+            assert zf.read("preader/frontend/document/credocument.lua") == sentinel_content, (
+                "Untouched upstream file credocument.lua must NOT be overwritten by manifest overlay!"
+            )
 
         # 2. Build & verify drop-in mode
         out_drop = tmp_path / "preader-dropin.zip"
@@ -398,7 +458,7 @@ def run_repo_self_test(repo_dir: Path) -> None:
             if not rejected:
                 raise AssertionError(f"Zip Slip payload was NOT rejected: {bad_name}")
 
-        print("[VERIFY] Packaging self-test passed (side-by-side, drop-in, SHA256, and 4 Zip Slip payloads rejected)")
+        print("[VERIFY] Packaging self-test passed (manifest-only overlay, side-by-side, drop-in, SHA256, and 4 Zip Slip payloads rejected)")
 
 
 def main() -> int:
@@ -406,7 +466,7 @@ def main() -> int:
     parser.add_argument("--repo", type=Path, help="Path to PReader repo")
     parser.add_argument("--base-zip", type=Path, help="Base upstream koreader-kobo zip")
     parser.add_argument("--out", type=Path, help="Output PReader zip path")
-    parser.add_argument("--target", default="kobo", choices=["kobo", "kobov5"], help="Target Kobo ABI")
+    parser.add_argument("--target", default="kobo", choices=["kobo", "kobov5", "linux"], help="Target ABI suffix")
     parser.add_argument(
         "--mode",
         default="side-by-side",
@@ -425,6 +485,12 @@ def main() -> int:
         help="Optional combined SHA256SUMS file to create/update alongside <out>.sha256",
     )
     parser.add_argument(
+        "--apply-to-dir",
+        type=Path,
+        default=None,
+        help="Apply PReader manifest overlay directly onto an extracted KOReader runtime dir (e.g. Linux x86_64 test runtime)",
+    )
+    parser.add_argument(
         "--verify-only",
         nargs="?",
         const="__SELF_TEST__",
@@ -432,6 +498,19 @@ def main() -> int:
         help="Verify an existing ZIP package (pass ZIP path), or omit path with --repo to run CI self-test",
     )
     args = parser.parse_args()
+
+    if args.apply_to_dir is not None:
+        if not args.repo:
+            parser.error("--apply-to-dir requires --repo")
+        overlaid = apply_preader_overlay(
+            args.repo,
+            args.apply_to_dir,
+            include_kobo_scripts=(args.target != "linux"),
+        )
+        git_rev = get_git_rev(args.repo, args.target)
+        (args.apply_to_dir / "git-rev").write_text(git_rev + "\n", encoding="utf-8")
+        print(f"[OK] Applied {overlaid} PReader overlays to {args.apply_to_dir} (rev={git_rev})")
+        return 0
 
     if args.verify_only is not None:
         if args.verify_only == "__SELF_TEST__":
@@ -445,7 +524,7 @@ def main() -> int:
         return 0
 
     if not args.repo or not args.base_zip or not args.out:
-        parser.error("--repo, --base-zip, and --out are required unless --verify-only is used")
+        parser.error("--repo, --base-zip, and --out are required unless --verify-only or --apply-to-dir is used")
 
     install_folder = args.install_folder or ("preader" if args.mode == "side-by-side" else "koreader")
     build_package(

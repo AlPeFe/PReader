@@ -82,14 +82,12 @@ function filemanagerutil.resetDocumentSettings(file)
         bookmarks_sorted_20220106 = true,
         bookmarks_version = true,
         cre_dom_version = true,
-        doc_size = true,
         highlight = true,
         highlight_paging = true,
         highlight_rolling = true,
         highlights_imported = true,
         last_page = true,
         last_xpointer = true,
-        last_epubcfi = true,
     }
     local file_abs_path = ffiUtil.realpath(file)
     if file_abs_path then
@@ -116,65 +114,34 @@ function filemanagerutil.saveSummary(doc_settings_or_file, summary)
     return doc_settings_or_file
 end
 
-local function getStatusAction(doc_settings_or_file, caller_callback)
+-- Generate all book status file dialog buttons in a row
+function filemanagerutil.genStatusButtonsRow(doc_settings_or_file, caller_callback)
     local file, summary, status
     if type(doc_settings_or_file) == "table" then
         file = doc_settings_or_file:readSetting("doc_path")
         summary = doc_settings_or_file:readSetting("summary") or {}
-        status = BookList.normalizeReadingStatus(summary.status)
+        status = summary.status
     else
         file = doc_settings_or_file
         summary = {}
         status = BookList.getBookStatus(file)
     end
-    local function setStatus(to_status)
-        summary.status = to_status
-        filemanagerutil.saveSummary(doc_settings_or_file, summary)
-        BookList.setBookInfoCacheProperty(file, "status", to_status)
-        caller_callback()
-    end
-    return status, setStatus
-end
-
-local function genStatusButtonsRow(genButton)
-    local buttons = {}
-    for i, status in ipairs(BookList.getBookStatuses()) do
-        buttons[i] = genButton(status)
-    end
-    return buttons
-end
-
--- Keep the flat row API for user patches and plugins that build their own dialogs.
-function filemanagerutil.genStatusButtonsRow(doc_settings_or_file, caller_callback)
-    local status, setStatus = getStatusAction(doc_settings_or_file, caller_callback)
-    return genStatusButtonsRow(function(to_status)
+    local function genStatusButton(to_status)
         return {
             text = BookList.getBookStatusString(to_status, false, true) .. (status == to_status and "  ✓" or ""),
             enabled = status ~= to_status,
-            callback = function() setStatus(to_status) end,
+            callback = function()
+                summary.status = to_status
+                filemanagerutil.saveSummary(doc_settings_or_file, summary)
+                BookList.setBookInfoCacheProperty(file, "status", to_status)
+                caller_callback()
+            end,
         }
-    end)
-end
-
-function filemanagerutil.genStatusButton(doc_settings_or_file, caller, caller_callback)
-    local status, setStatus = getStatusAction(doc_settings_or_file, caller_callback)
+    end
     return {
-        id = "book_status",
-        text = T(_("Book status: %1"), BookList.getBookStatusString(status, false, true)) .. " ▾",
-        callback = function()
-            local ButtonSelector = require("ui/widget/buttonselector")
-            local dimen = caller.file_dialog:getButtonById("book_status").dimen
-            local width = math.floor(dimen.w * 0.6)
-            UIManager:show(ButtonSelector:new{
-                values = BookList.getStatusSelectorValues(),
-                current_value = status,
-                width = width,
-                anchor = function()
-                    return { y = dimen.y, w = width, h = dimen.h }, true
-                end,
-                callback = setStatus,
-            })
-        end,
+        genStatusButton("reading"),
+        genStatusButton("abandoned"),
+        genStatusButton("complete"),
     }
 end
 
@@ -201,7 +168,11 @@ function filemanagerutil.genMultipleStatusButtonsRow(files, caller_callback, but
             end,
         }
     end
-    return genStatusButtonsRow(genStatusButton)
+    return {
+        genStatusButton("reading"),
+        genStatusButton("abandoned"),
+        genStatusButton("complete"),
+    }
 end
 
 -- Generate "Reset" file dialog button
@@ -472,63 +443,7 @@ function filemanagerutil.showChooseDialog(title_header, caller_callback, current
     UIManager:show(dialog)
 end
 
-function filemanagerutil.showSearchResultsOpenFileDialog(caller_ui, text, file, search_str, found_pos, caller_pre_callback)
-    local ButtonDialog = require("ui/widget/buttondialog")
-    local open_file_dialog
-    local function doOpen(after_open_callback)
-        UIManager:close(open_file_dialog)
-        filemanagerutil.openFile(caller_ui, file, caller_pre_callback, true, after_open_callback)
-    end
-    open_file_dialog = ButtonDialog:new{
-        title = BD.filename(text),
-        title_align = "center",
-        buttons = {
-            {{
-                text = _("Open"),
-                callback = function()
-                    doOpen()
-                end,
-            }},
-            {{
-                text = _("Open at first search result"),
-                callback = function()
-                    doOpen(function(ui)
-                        ui.link:addCurrentLocationToStack()
-                        ui.search.last_search_text = search_str
-                        if ui.rolling and type(found_pos) == "string" then
-                            ui.rolling:onGotoXPointer(found_pos, found_pos)
-                        elseif ui.paging and type(found_pos) == "number" then
-                            ui.paging:onGotoPage(found_pos)
-                        end
-                    end)
-                end,
-            }},
-            {{
-                text = _("Open and search forward"),
-                callback = function()
-                    doOpen(function(ui)
-                        UIManager:nextTick(function()
-                            ui.search:searchCallback(0, search_str)
-                        end)
-                    end)
-                end,
-            }},
-            {{
-                text = _("Open and search all results"),
-                callback = function()
-                    doOpen(function(ui)
-                        UIManager:nextTick(function()
-                            ui.search:searchCallback(nil, search_str)
-                        end)
-                    end)
-                end,
-            }},
-        },
-    }
-    UIManager:show(open_file_dialog)
-end
-
-function filemanagerutil.openFile(ui, file, caller_pre_callback, no_dialog, after_open_callback)
+function filemanagerutil.openFile(ui, file, caller_pre_callback, no_dialog)
     local openFile = function()
         if caller_pre_callback then
             caller_pre_callback()
@@ -545,11 +460,11 @@ function filemanagerutil.openFile(ui, file, caller_pre_callback, no_dialog, afte
                         ui[provider.provider]:openFile(file)
                     end
                 else -- document
-                    ui:switchDocument(file, nil, after_open_callback, provider, is_provider_forced)
+                    ui:switchDocument(file, nil, nil, provider, is_provider_forced)
                 end
             end
         else -- FM
-            ui:openFile(file, nil, nil, nil, after_open_callback)
+            ui:openFile(file)
         end
     end
 

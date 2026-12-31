@@ -121,7 +121,7 @@ function ReaderBridge:prefetchNextChapters(book_id, count, is_online)
     -- Fallback: walk /next links if series list wasn't available
     if #candidates == 0 then
         local cursor = book_id
-        for _ = 1, count do
+        for _i = 1, count do
             local nxt = self:resolveNextBook(cursor, is_online)
             if not nxt then break end
             if not self.cache:getLocalPath(nxt.id) then
@@ -152,7 +152,7 @@ function ReaderBridge:cleanupFinishedChapters(series_id, current_book_id, keep_r
 
     local books = self.cache:getBooksInSeries(series_id)
     local downloaded = {}
-    for _, b in ipairs(books) do
+    for __, b in ipairs(books) do
         local lp = self.cache:getLocalPath(b.id)
         if lp then
             downloaded[#downloaded + 1] = { book = b, path = lp }
@@ -292,8 +292,8 @@ function ReaderBridge:resolveContinueReading(is_online)
     -- Offline fallback: first unread (or first available) downloaded chapter
     if self.cache then
         local dl_series = self.cache:getDownloadedSeries()
-        for _, s in ipairs(dl_series) do
-            for _, b in ipairs(s.downloadedBooks or {}) do
+        for __, s in ipairs(dl_series) do
+            for __, b in ipairs(s.downloadedBooks or {}) do
                 if not b.completed then
                     local lp = self.cache:getLocalPath(b.id)
                     if lp then
