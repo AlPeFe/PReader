@@ -291,34 +291,36 @@ function SettingsMenu.buildMenuTable(plugin)
                             UIManager:show(InfoMessage:new{ text = _("Username and password are required."), timeout = 3 })
                             return
                         end
-                        Trapper:wrap(function()
-                            Trapper:info(_("Authenticating and generating API key…"))
-                            local tmp_client = KomgaClient.new{
-                                base_url = url,
-                                allow_insecure_tls = s:get("allow_insecure_tls", false),
-                                ca_bundle_path = s:get("ca_bundle_path", ""),
-                                cf_access_client_id = s:get("cf_access_client_id", ""),
-                                cf_access_client_secret = s:get("cf_access_client_secret", ""),
-                            }
-                            local key, err = tmp_client:generateApiKey(user, pass, "PReader Komga Extension")
-                            -- Explicitly drop local password reference
-                            pass = nil
-                            Trapper:clear()
-                            if not key then
+                        plugin:runOnline(function()
+                            Trapper:wrap(function()
+                                Trapper:info(_("Authenticating and generating API key…"))
+                                local tmp_client = KomgaClient.new{
+                                    base_url = url,
+                                    allow_insecure_tls = s:get("allow_insecure_tls", false),
+                                    ca_bundle_path = s:get("ca_bundle_path", ""),
+                                    cf_access_client_id = s:get("cf_access_client_id", ""),
+                                    cf_access_client_secret = s:get("cf_access_client_secret", ""),
+                                }
+                                local key, err = tmp_client:generateApiKey(user, pass, "PReader Komga Extension")
+                                -- Explicitly drop local password reference
+                                pass = nil
+                                Trapper:clear()
+                                if not key then
+                                    UIManager:show(InfoMessage:new{
+                                        text = T(_("Failed to generate API key: %1"), tostring(err)),
+                                        timeout = 4,
+                                    })
+                                    return
+                                end
+                                s:set("api_key", key)
+                                s:save()
+                                plugin:rebuildClient()
+                                if touchmenu_instance then touchmenu_instance:updateItems() end
                                 UIManager:show(InfoMessage:new{
-                                    text = T(_("Failed to generate API key: %1"), tostring(err)),
-                                    timeout = 4,
+                                    text = _("API key generated and saved! Your password was not stored."),
+                                    timeout = 3,
                                 })
-                                return
-                            end
-                            s:set("api_key", key)
-                            s:save()
-                            plugin:rebuildClient()
-                            if touchmenu_instance then touchmenu_instance:updateItems() end
-                            UIManager:show(InfoMessage:new{
-                                text = _("API key generated and saved! Your password was not stored."),
-                                timeout = 3,
-                            })
+                            end)
                         end)
                     end,
                 },
@@ -333,22 +335,24 @@ function SettingsMenu.buildMenuTable(plugin)
             UIManager:show(InfoMessage:new{ text = _("Configure Server URL and API Key first."), timeout = 3 })
             return
         end
-        Trapper:wrap(function()
-            Trapper:info(_("Testing Komga connection…"))
-            local ok, res = plugin.client:ping()
-            Trapper:clear()
-            if ok then
-                local email = type(res) == "table" and (res.email or res.id) or "OK"
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Connected to Komga as %1!"), tostring(email)),
-                    timeout = 3,
-                })
-            else
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Connection failed: %1"), tostring(res)),
-                    timeout = 4,
-                })
-            end
+        plugin:runOnline(function()
+            Trapper:wrap(function()
+                Trapper:info(_("Testing Komga connection…"))
+                local ok, res = plugin.client:ping()
+                Trapper:clear()
+                if ok then
+                    local email = type(res) == "table" and (res.email or res.id) or "OK"
+                    UIManager:show(InfoMessage:new{
+                        text = T(_("Connected to Komga as %1!"), tostring(email)),
+                        timeout = 3,
+                    })
+                else
+                    UIManager:show(InfoMessage:new{
+                        text = T(_("Connection failed: %1"), tostring(res)),
+                        timeout = 4,
+                    })
+                end
+            end)
         end)
     end
 
@@ -633,12 +637,14 @@ function SettingsMenu.buildMenuTable(plugin)
                     end,
                     keep_menu_open = true,
                     callback = function(tm)
-                        local res = plugin.sync_engine:flushDirtyQueue()
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Synced %1 chapter(s), %2 failed, %3 remaining."), res.flushed, res.failed, res.remaining),
-                            timeout = 3,
-                        })
-                        if tm then tm:updateItems() end
+                        plugin:runOnline(function()
+                            local res = plugin.sync_engine:flushDirtyQueue()
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Synced %1 chapter(s), %2 failed, %3 remaining."), res.flushed, res.failed, res.remaining),
+                                timeout = 3,
+                            })
+                            if tm then tm:updateItems() end
+                        end)
                     end,
                 },
                 {

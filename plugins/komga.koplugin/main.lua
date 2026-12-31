@@ -202,6 +202,19 @@ function KomgaPlugin:showQueueDialog()
     QueueDialog.show(self)
 end
 
+-- Ensure Wi-Fi + DHCP/DNS are up on Kobo before executing any online-only Komga action.
+-- Offline actions (Hub, Offline Library, local Continue Reading) never call this!
+function KomgaPlugin:runOnline(fn)
+    if type(fn) ~= "function" then return end
+    if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+        if NetworkMgr.runWhenOnline then
+            NetworkMgr:runWhenOnline(fn)
+            return
+        end
+    end
+    fn()
+end
+
 function KomgaPlugin:openBookFile(filepath)
     if type(filepath) ~= "string" or filepath == "" then return end
     local ReaderUI = require("apps/reader/readerui")
@@ -211,7 +224,9 @@ function KomgaPlugin:openBookFile(filepath)
 end
 
 function KomgaPlugin:openStreamReader(book, opts)
-    StreamReader.open(self, book, opts)
+    self:runOnline(function()
+        StreamReader.open(self, book, opts)
+    end)
 end
 
 -- Run pending queue items interactively inside Trapper (cancellable on tap, standby prevented!).
@@ -294,13 +309,7 @@ function KomgaPlugin:startQueueRunner(on_update, opts)
         end)
     end
 
-    if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
-        if NetworkMgr.runWhenOnline then
-            NetworkMgr:runWhenOnline(runBatch)
-            return
-        end
-    end
-    runBatch()
+    self:runOnline(runBatch)
 end
 
 -- 1-Tap "Sync All Subscriptions": pulls latest chapters for every subscribed series,
@@ -366,13 +375,7 @@ function KomgaPlugin:syncSubscriptions(opts)
         end)
     end
 
-    if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
-        if NetworkMgr.runWhenOnline then
-            NetworkMgr:runWhenOnline(runSync)
-            return
-        end
-    end
-    runSync()
+    self:runOnline(runSync)
 end
 
 -- Dispatcher event handlers
@@ -419,7 +422,9 @@ function KomgaPlugin:onKomgaPullProgress()
         UIManager:show(InfoMessage:new{ text = _("This document is not linked to Komga."), timeout = 2 })
         return true
     end
-    self:_pullProgress(true)
+    self:runOnline(function()
+        self:_pullProgress(true)
+    end)
     return true
 end
 

@@ -186,12 +186,14 @@ function ChapterPicker.show(plugin, opts)
                 text = book.completed and _("Mark as Unread") or _("Mark as Read"),
                 callback = function()
                     UIManager:close(dlg)
-                    local ok, err = plugin.sync_engine:markBookReadStatus(book, not book.completed)
-                    if not ok then
-                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                    else
-                        if rebuild then rebuild() end
-                    end
+                    plugin:runOnline(function()
+                        local ok, err = plugin.sync_engine:markBookReadStatus(book, not book.completed)
+                        if not ok then
+                            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                        else
+                            if rebuild then rebuild() end
+                        end
+                    end)
                 end,
             }}
         end
@@ -434,22 +436,26 @@ function ChapterPicker.show(plugin, opts)
                 text = _("Mark Series as Read"),
                 callback = function()
                     UIManager:close(dlg)
-                    local ok = plugin.sync_engine:markSeriesReadStatus(series, true)
-                    if ok then
-                        for __, b in ipairs(all_books) do b.completed = true; b.inProgress = false end
-                        rebuild()
-                    end
+                    plugin:runOnline(function()
+                        local ok = plugin.sync_engine:markSeriesReadStatus(series, true)
+                        if ok then
+                            for __, b in ipairs(all_books) do b.completed = true; b.inProgress = false end
+                            rebuild()
+                        end
+                    end)
                 end,
             }}
             rows[#rows + 1] = {{
                 text = _("Mark Series as Unread"),
                 callback = function()
                     UIManager:close(dlg)
-                    local ok = plugin.sync_engine:markSeriesReadStatus(series, false)
-                    if ok then
-                        for __, b in ipairs(all_books) do b.completed = false; b.inProgress = false; b.page = 0 end
-                        rebuild()
-                    end
+                    plugin:runOnline(function()
+                        local ok = plugin.sync_engine:markSeriesReadStatus(series, false)
+                        if ok then
+                            for __, b in ipairs(all_books) do b.completed = false; b.inProgress = false; b.page = 0 end
+                            rebuild()
+                        end
+                    end)
                 end,
             }}
         end
@@ -540,41 +546,43 @@ function ChapterPicker.show(plugin, opts)
     end
 
     if #all_books == 0 and series and plugin.client and not offline_only then
-        Trapper:wrap(function()
-            Trapper:info(T(_("Loading chapters for %1…"), series.title))
-            local page, err = plugin.client:getBooksForSeries(series.id)
-            Trapper:clear()
-            if not page then
-                -- Fallback to cached chapters if available!
-                local cached = plugin.cache:getBooksInSeries(series.id)
-                if #cached > 0 then
-                    all_books = cached
-                    offline_only = true
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Server unreachable (%1). Showing cached chapters."), tostring(err)),
-                        timeout = 3,
-                    })
-                    openMenu()
-                else
-                    UIManager:show(InfoMessage:new{ text = T(_("Failed to load chapters: %1"), tostring(err)), timeout = 3 })
+        plugin:runOnline(function()
+            Trapper:wrap(function()
+                Trapper:info(T(_("Loading chapters for %1…"), series.title))
+                local page, err = plugin.client:getBooksForSeries(series.id)
+                Trapper:clear()
+                if not page then
+                    -- Fallback to cached chapters if available!
+                    local cached = plugin.cache:getBooksInSeries(series.id)
+                    if #cached > 0 then
+                        all_books = cached
+                        offline_only = true
+                        UIManager:show(InfoMessage:new{
+                            text = T(_("Server unreachable (%1). Showing cached chapters."), tostring(err)),
+                            timeout = 3,
+                        })
+                        openMenu()
+                    else
+                        UIManager:show(InfoMessage:new{ text = T(_("Failed to load chapters: %1"), tostring(err)), timeout = 3 })
+                    end
+                    return
                 end
-                return
-            end
-            all_books = KomgaParse.applySeriesContext(page.items, series)
-            plugin.cache:recordSeries(series)
-            plugin.cache:recordBooks(all_books, true)
-            plugin.cache:flush()
-            -- Prefetch first page of chapter thumbnails asynchronously if cover caching is on
-            if plugin.settings:get("cache_covers", true) and plugin.cover_cache then
-                for i = 1, math.min(9, #all_books) do
-                    local b = all_books[i]
-                    if not plugin.cover_cache:getCoverPath("book", b.id) then
-                        pcall(plugin.cover_cache.fetchCover, plugin.cover_cache,
-                            plugin.client, "book", b.id, b.lastModified)
+                all_books = KomgaParse.applySeriesContext(page.items, series)
+                plugin.cache:recordSeries(series)
+                plugin.cache:recordBooks(all_books, true)
+                plugin.cache:flush()
+                -- Prefetch first page of chapter thumbnails asynchronously if cover caching is on
+                if plugin.settings:get("cache_covers", true) and plugin.cover_cache then
+                    for i = 1, math.min(9, #all_books) do
+                        local b = all_books[i]
+                        if not plugin.cover_cache:getCoverPath("book", b.id) then
+                            pcall(plugin.cover_cache.fetchCover, plugin.cover_cache,
+                                plugin.client, "book", b.id, b.lastModified)
+                        end
                     end
                 end
-            end
-            openMenu()
+                openMenu()
+            end)
         end)
     else
         openMenu()

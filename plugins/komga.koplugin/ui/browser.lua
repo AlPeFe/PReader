@@ -121,28 +121,30 @@ local function triggerSeriesBatchDownload(plugin, series, mode, opts, on_done)
         })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(T(_("Planning chapters for %1…"), series.title or series.id))
-        local res, err = plugin.queue:enqueueSeries(series, mode, opts)
-        Trapper:clear()
-        if not res then
-            UIManager:show(InfoMessage:new{ text = T(_("Failed to enqueue series: %1"), tostring(err)), timeout = 4 })
-            return
-        end
-        if res.added == 0 then
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(T(_("Planning chapters for %1…"), series.title or series.id))
+            local res, err = plugin.queue:enqueueSeries(series, mode, opts)
+            Trapper:clear()
+            if not res then
+                UIManager:show(InfoMessage:new{ text = T(_("Failed to enqueue series: %1"), tostring(err)), timeout = 4 })
+                return
+            end
+            if res.added == 0 then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("%1: all %2 matching chapter(s) already downloaded or queued."),
+                        series.title, res.selected_chapters),
+                    timeout = 3,
+                })
+                return
+            end
             UIManager:show(InfoMessage:new{
-                text = T(_("%1: all %2 matching chapter(s) already downloaded or queued."),
-                    series.title, res.selected_chapters),
-                timeout = 3,
+                text = T(_("Queued %1 chapter(s) from %2 (%3 skipped). Starting download…"),
+                    res.added, series.title, res.skipped),
+                timeout = 2,
             })
-            return
-        end
-        UIManager:show(InfoMessage:new{
-            text = T(_("Queued %1 chapter(s) from %2 (%3 skipped). Starting download…"),
-                res.added, series.title, res.skipped),
-            timeout = 2,
-        })
-        plugin:startQueueRunner(on_done, { skip_space_check = true })
+            plugin:startQueueRunner(on_done, { skip_space_check = true })
+        end)
     end)
 end
 
@@ -164,23 +166,25 @@ local function triggerMultiSeriesBatchDownload(plugin, series_list, mode, label,
         })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(T(_("Planning %1 series (%2)…"), #series_list, label or mode))
-        local agg = plugin.queue:enqueueMultipleSeries(series_list, mode)
-        Trapper:clear()
-        if agg.added == 0 then
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(T(_("Planning %1 series (%2)…"), #series_list, label or mode))
+            local agg = plugin.queue:enqueueMultipleSeries(series_list, mode)
+            Trapper:clear()
+            if agg.added == 0 then
+                UIManager:show(InfoMessage:new{
+                    text = T(_("All chapters across %1 series are already downloaded or queued."), agg.series_count),
+                    timeout = 3,
+                })
+                return
+            end
             UIManager:show(InfoMessage:new{
-                text = T(_("All chapters across %1 series are already downloaded or queued."), agg.series_count),
-                timeout = 3,
+                text = T(_("Queued %1 chapter(s) across %2 series (%3 skipped). Starting batch download…"),
+                    agg.added, agg.series_count, agg.skipped),
+                timeout = 2,
             })
-            return
-        end
-        UIManager:show(InfoMessage:new{
-            text = T(_("Queued %1 chapter(s) across %2 series (%3 skipped). Starting batch download…"),
-                agg.added, agg.series_count, agg.skipped),
-            timeout = 2,
-        })
-        plugin:startQueueRunner(on_done, { skip_space_check = true })
+            plugin:startQueueRunner(on_done, { skip_space_check = true })
+        end)
     end)
 end
 
@@ -277,36 +281,38 @@ function Browser.showSeriesActionMenu(plugin, series, opts)
             text = _("⚡ Stream Now (No Download)"),
             callback = function()
                 UIManager:close(dlg)
-                Trapper:wrap(function()
-                    Trapper:info(T(_("Loading chapters for %1…"), series.title or series.id))
-                    local page, err = plugin.client:getBooksForSeries(series.id)
-                    Trapper:clear()
-                    if not page or not page.items or #page.items == 0 then
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Error: %1"), tostring(err or _("No chapters match the current filter."))),
-                            timeout = 3,
-                        })
-                        return
-                    end
-                    local books = KomgaParse.applySeriesContext(page.items, series)
-                    plugin.cache:recordSeries(series)
-                    plugin.cache:recordBooks(books, true)
-                    plugin.cache:flush()
-                    -- Pick first in-progress or first unread chapter (fallback: first chapter)
-                    local target = books[1]
-                    for __, b in ipairs(books) do
-                        if b.inProgress then target = b; break end
-                    end
-                    if target == books[1] and target.completed then
-                        for __, b in ipairs(books) do
-                            if not b.completed then target = b; break end
+                plugin:runOnline(function()
+                    Trapper:wrap(function()
+                        Trapper:info(T(_("Loading chapters for %1…"), series.title or series.id))
+                        local page, err = plugin.client:getBooksForSeries(series.id)
+                        Trapper:clear()
+                        if not page or not page.items or #page.items == 0 then
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Error: %1"), tostring(err or _("No chapters match the current filter."))),
+                                timeout = 3,
+                            })
+                            return
                         end
-                    end
-                    plugin:openStreamReader(target, {
-                        series = series,
-                        all_books = books,
-                        on_close = on_changed,
-                    })
+                        local books = KomgaParse.applySeriesContext(page.items, series)
+                        plugin.cache:recordSeries(series)
+                        plugin.cache:recordBooks(books, true)
+                        plugin.cache:flush()
+                        -- Pick first in-progress or first unread chapter (fallback: first chapter)
+                        local target = books[1]
+                        for __, b in ipairs(books) do
+                            if b.inProgress then target = b; break end
+                        end
+                        if target == books[1] and target.completed then
+                            for __, b in ipairs(books) do
+                                if not b.completed then target = b; break end
+                            end
+                        end
+                        plugin:openStreamReader(target, {
+                            series = series,
+                            all_books = books,
+                            on_close = on_changed,
+                        })
+                    end)
                 end)
             end,
         }}
@@ -357,26 +363,30 @@ function Browser.showSeriesActionMenu(plugin, series, opts)
             text = _("Mark Series as Read"),
             callback = function()
                 UIManager:close(dlg)
-                local ok, err = plugin.sync_engine:markSeriesReadStatus(series, true)
-                if not ok then
-                    UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                else
-                    UIManager:show(InfoMessage:new{ text = _("Series marked as read."), timeout = 2 })
-                    if on_changed then on_changed() end
-                end
+                plugin:runOnline(function()
+                    local ok, err = plugin.sync_engine:markSeriesReadStatus(series, true)
+                    if not ok then
+                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                    else
+                        UIManager:show(InfoMessage:new{ text = _("Series marked as read."), timeout = 2 })
+                        if on_changed then on_changed() end
+                    end
+                end)
             end,
         }}
         rows[#rows + 1] = {{
             text = _("Mark Series as Unread"),
             callback = function()
                 UIManager:close(dlg)
-                local ok, err = plugin.sync_engine:markSeriesReadStatus(series, false)
-                if not ok then
-                    UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                else
-                    UIManager:show(InfoMessage:new{ text = _("Series marked as unread."), timeout = 2 })
-                    if on_changed then on_changed() end
-                end
+                plugin:runOnline(function()
+                    local ok, err = plugin.sync_engine:markSeriesReadStatus(series, false)
+                    if not ok then
+                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                    else
+                        UIManager:show(InfoMessage:new{ text = _("Series marked as unread."), timeout = 2 })
+                        if on_changed then on_changed() end
+                    end
+                end)
             end,
         }}
     end
@@ -587,19 +597,21 @@ function Browser.showSeriesView(plugin, opts)
                 text = _("↻ Refresh"),
                 callback = function()
                     UIManager:close(dlg)
-                    Trapper:wrap(function()
-                        Trapper:info(T(_("Refreshing %1…"), title))
-                        local res, err = fetch_fn()
-                        Trapper:clear()
-                        if not res then
-                            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                            return
-                        end
-                        series_list = res.items or res
-                        plugin.cache:recordSeriesList(series_list)
-                        plugin.cache:flush()
-                        prefetchCovers(plugin, "series", series_list, 9)
-                        rebuild()
+                    plugin:runOnline(function()
+                        Trapper:wrap(function()
+                            Trapper:info(T(_("Refreshing %1…"), title))
+                            local res, err = fetch_fn()
+                            Trapper:clear()
+                            if not res then
+                                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                                return
+                            end
+                            series_list = res.items or res
+                            plugin.cache:recordSeriesList(series_list)
+                            plugin.cache:flush()
+                            prefetchCovers(plugin, "series", series_list, 9)
+                            rebuild()
+                        end)
                     end)
                 end,
             }}
@@ -640,19 +652,25 @@ function Browser.showSeriesView(plugin, opts)
     end
 
     if #series_list == 0 and fetch_fn then
-        Trapper:wrap(function()
-            Trapper:info(T(_("Loading %1…"), title))
-            local res, err = fetch_fn()
-            Trapper:clear()
-            if not res then
-                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                return
-            end
-            series_list = res.items or res
-            plugin.cache:recordSeriesList(series_list)
-            plugin.cache:flush()
-            prefetchCovers(plugin, "series", series_list, 9)
-            createAndShow()
+        if not plugin.client then
+            UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
+            return
+        end
+        plugin:runOnline(function()
+            Trapper:wrap(function()
+                Trapper:info(T(_("Loading %1…"), title))
+                local res, err = fetch_fn()
+                Trapper:clear()
+                if not res then
+                    UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                    return
+                end
+                series_list = res.items or res
+                plugin.cache:recordSeriesList(series_list)
+                plugin.cache:flush()
+                prefetchCovers(plugin, "series", series_list, 9)
+                createAndShow()
+            end)
         end)
     else
         createAndShow()
@@ -686,82 +704,86 @@ local function showLibraries(plugin)
         UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(_("Loading libraries…"))
-        local libs, err = plugin.client:getLibraries()
-        Trapper:clear()
-        if not libs then
-            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-            return
-        end
-        plugin.cache:recordLibraries(libs)
-        plugin.cache:flush()
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(_("Loading libraries…"))
+            local libs, err = plugin.client:getLibraries()
+            Trapper:clear()
+            if not libs then
+                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                return
+            end
+            plugin.cache:recordLibraries(libs)
+            plugin.cache:flush()
 
-        local items = {}
-        for __, lib in ipairs(libs) do
-            items[#items + 1] = {
-                text = lib.name,
-                library = lib,
-            }
-        end
-        if #items == 0 then
-            items[1] = { text = _("No libraries found.") }
-        end
-
-        local lib_menu = Menu:new{
-            title = _("Komga Libraries (hold to batch download)"),
-            item_table = items,
-            is_borderless = true,
-            is_popout = false,
-            width = Device.screen:getWidth(),
-            height = Device.screen:getHeight(),
-            onMenuSelect = function(_self, item)
-                if item and item.library then
-                    local lib = item.library
-                    Browser.showSeriesView(plugin, {
-                        title = lib.name,
-                        fetch_fn = function()
-                            return plugin.client:getAllSeries({ library_id = lib.id })
-                        end,
-                    })
-                end
-            end,
-            onMenuHold = function(_self, item)
-                if not (item and item.library) then return end
-                local lib = item.library
-                local dlg
-                local function dlLib(mode, label)
-                    UIManager:close(dlg)
-                    Trapper:wrap(function()
-                        Trapper:info(T(_("Loading series in %1…"), lib.name))
-                        local page, lerr = plugin.client:getAllSeries({ library_id = lib.id })
-                        Trapper:clear()
-                        if not page then
-                            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(lerr)), timeout = 3 })
-                            return
-                        end
-                        triggerMultiSeriesBatchDownload(plugin, page.items, mode, label)
-                    end)
-                end
-                dlg = ButtonDialog:new{
-                    title = lib.name,
-                    buttons = {
-                        {{ text = _("⬇ Download All Unread in Library"), callback = function() dlLib("unread", lib.name .. " Unread") end }},
-                        {{ text = _("⬇ Download Entire Library (All)"), callback = function() dlLib("all", lib.name .. " All") end }},
-                        {{ text = _("Browse Series"), callback = function()
-                            UIManager:close(dlg)
-                            Browser.showSeriesView(plugin, {
-                                title = lib.name,
-                                fetch_fn = function() return plugin.client:getAllSeries({ library_id = lib.id }) end,
-                            })
-                        end }},
-                        {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
-                    },
+            local items = {}
+            for __, lib in ipairs(libs) do
+                items[#items + 1] = {
+                    text = lib.name,
+                    library = lib,
                 }
-                UIManager:show(dlg)
-            end,
-        }
-        UIManager:show(lib_menu)
+            end
+            if #items == 0 then
+                items[1] = { text = _("No libraries found.") }
+            end
+
+            local lib_menu = Menu:new{
+                title = _("Komga Libraries (hold to batch download)"),
+                item_table = items,
+                is_borderless = true,
+                is_popout = false,
+                width = Device.screen:getWidth(),
+                height = Device.screen:getHeight(),
+                onMenuSelect = function(_self, item)
+                    if item and item.library then
+                        local lib = item.library
+                        Browser.showSeriesView(plugin, {
+                            title = lib.name,
+                            fetch_fn = function()
+                                return plugin.client:getAllSeries({ library_id = lib.id })
+                            end,
+                        })
+                    end
+                end,
+                onMenuHold = function(_self, item)
+                    if not (item and item.library) then return end
+                    local lib = item.library
+                    local dlg
+                    local function dlLib(mode, label)
+                        UIManager:close(dlg)
+                        plugin:runOnline(function()
+                            Trapper:wrap(function()
+                                Trapper:info(T(_("Loading series in %1…"), lib.name))
+                                local page, lerr = plugin.client:getAllSeries({ library_id = lib.id })
+                                Trapper:clear()
+                                if not page then
+                                    UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(lerr)), timeout = 3 })
+                                    return
+                                end
+                                triggerMultiSeriesBatchDownload(plugin, page.items, mode, label)
+                            end)
+                        end)
+                    end
+                    dlg = ButtonDialog:new{
+                        title = lib.name,
+                        buttons = {
+                            {{ text = _("⬇ Download All Unread in Library"), callback = function() dlLib("unread", lib.name .. " Unread") end }},
+                            {{ text = _("⬇ Download Entire Library (All)"), callback = function() dlLib("all", lib.name .. " All") end }},
+                            {{ text = _("Browse Series"), callback = function()
+                                UIManager:close(dlg)
+                                Browser.showSeriesView(plugin, {
+                                    title = lib.name,
+                                    fetch_fn = function() return plugin.client:getAllSeries({ library_id = lib.id }) end,
+                                })
+                            end }},
+                            {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
+                        },
+                    }
+                    UIManager:show(dlg)
+                end,
+            }
+            UIManager:show(lib_menu)
+        end)
     end)
 end
 
@@ -771,82 +793,86 @@ local function showCollections(plugin)
         UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(_("Loading collections…"))
-        local page, err = plugin.client:getCollections()
-        Trapper:clear()
-        if not page then
-            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-            return
-        end
-        prefetchCovers(plugin, "collection", page.items, 9)
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(_("Loading collections…"))
+            local page, err = plugin.client:getCollections()
+            Trapper:clear()
+            if not page then
+                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                return
+            end
+            prefetchCovers(plugin, "collection", page.items, 9)
 
-        local entries = {}
-        for __, col in ipairs(page.items) do
-            entries[#entries + 1] = {
-                text = col.name,
-                subtitle = T(_("%1 series"), col.seriesCount or 0),
-                cover_type = "collection",
-                cover_id = col.id,
-                collection = col,
-                callback = function()
-                    Browser.showSeriesView(plugin, {
-                        title = col.name,
-                        fetch_fn = function() return plugin.client:getSeriesForCollection(col.id) end,
-                    })
-                end,
-                hold_callback = function()
-                    local dlg
-                    local function dlCollection(mode, label)
-                        UIManager:close(dlg)
-                        Trapper:wrap(function()
-                            Trapper:info(T(_("Loading collection %1…"), col.name))
-                            local s_page, cerr = plugin.client:getSeriesForCollection(col.id)
-                            Trapper:clear()
-                            if not s_page then
-                                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(cerr)), timeout = 3 })
-                                return
-                            end
-                            triggerMultiSeriesBatchDownload(plugin, s_page.items, mode, label)
-                        end)
-                    end
-                    dlg = ButtonDialog:new{
-                        title = col.name,
-                        buttons = {
-                            {{ text = _("⬇ Download Entire Collection (All)"), callback = function() dlCollection("all", col.name) end }},
-                            {{ text = _("⬇ Download Collection Unread"), callback = function() dlCollection("unread", col.name .. " Unread") end }},
-                            {{ text = _("Open Collection"), callback = function()
-                                UIManager:close(dlg)
-                                Browser.showSeriesView(plugin, {
-                                    title = col.name,
-                                    fetch_fn = function() return plugin.client:getSeriesForCollection(col.id) end,
-                                })
-                            end }},
-                            {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
-                        },
-                    }
-                    UIManager:show(dlg)
-                end,
-            }
-        end
-        if #entries == 0 then
-            entries[1] = { text = _("No collections found.") }
-        end
+            local entries = {}
+            for __, col in ipairs(page.items) do
+                entries[#entries + 1] = {
+                    text = col.name,
+                    subtitle = T(_("%1 series"), col.seriesCount or 0),
+                    cover_type = "collection",
+                    cover_id = col.id,
+                    collection = col,
+                    callback = function()
+                        Browser.showSeriesView(plugin, {
+                            title = col.name,
+                            fetch_fn = function() return plugin.client:getSeriesForCollection(col.id) end,
+                        })
+                    end,
+                    hold_callback = function()
+                        local dlg
+                        local function dlCollection(mode, label)
+                            UIManager:close(dlg)
+                            plugin:runOnline(function()
+                                Trapper:wrap(function()
+                                    Trapper:info(T(_("Loading collection %1…"), col.name))
+                                    local s_page, cerr = plugin.client:getSeriesForCollection(col.id)
+                                    Trapper:clear()
+                                    if not s_page then
+                                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(cerr)), timeout = 3 })
+                                        return
+                                    end
+                                    triggerMultiSeriesBatchDownload(plugin, s_page.items, mode, label)
+                                end)
+                            end)
+                        end
+                        dlg = ButtonDialog:new{
+                            title = col.name,
+                            buttons = {
+                                {{ text = _("⬇ Download Entire Collection (All)"), callback = function() dlCollection("all", col.name) end }},
+                                {{ text = _("⬇ Download Collection Unread"), callback = function() dlCollection("unread", col.name .. " Unread") end }},
+                                {{ text = _("Open Collection"), callback = function()
+                                    UIManager:close(dlg)
+                                    Browser.showSeriesView(plugin, {
+                                        title = col.name,
+                                        fetch_fn = function() return plugin.client:getSeriesForCollection(col.id) end,
+                                    })
+                                end }},
+                                {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
+                            },
+                        }
+                        UIManager:show(dlg)
+                    end,
+                }
+            end
+            if #entries == 0 then
+                entries[1] = { text = _("No collections found.") }
+            end
 
-        local use_grid = plugin.settings:get("view_mode", "grid") == "grid"
-        local MenuClass = use_grid and KomgaGridMenu or KomgaListMenu
-        UIManager:show(MenuClass:new{
-            title = _("Collections (hold to download all)"),
-            item_table = entries,
-            is_borderless = true,
-            is_popout = false,
-            width = Device.screen:getWidth(),
-            height = Device.screen:getHeight(),
-            columns = plugin.settings:get("grid_columns", 3),
-            grid_rows = plugin.settings:get("grid_rows", 3),
-            list_rows = plugin.settings:get("list_rows", 6),
-            cover_cache = plugin.cover_cache,
-        })
+            local use_grid = plugin.settings:get("view_mode", "grid") == "grid"
+            local MenuClass = use_grid and KomgaGridMenu or KomgaListMenu
+            UIManager:show(MenuClass:new{
+                title = _("Collections (hold to download all)"),
+                item_table = entries,
+                is_borderless = true,
+                is_popout = false,
+                width = Device.screen:getWidth(),
+                height = Device.screen:getHeight(),
+                columns = plugin.settings:get("grid_columns", 3),
+                grid_rows = plugin.settings:get("grid_rows", 3),
+                list_rows = plugin.settings:get("list_rows", 6),
+                cover_cache = plugin.cover_cache,
+            })
+        end)
     end)
 end
 
@@ -857,116 +883,122 @@ local function showReadLists(plugin)
         UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(_("Loading read lists…"))
-        local page, err = plugin.client:getReadLists()
-        Trapper:clear()
-        if not page then
-            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-            return
-        end
-        prefetchCovers(plugin, "readlist", page.items, 9)
-
-        local entries = {}
-        for __, rl in ipairs(page.items) do
-            local readlist = rl
-            local function openReadListBooks()
-                Trapper:wrap(function()
-                    Trapper:info(T(_("Loading read list %1…"), readlist.name))
-                    local b_page, berr = plugin.client:getBooksForReadList(readlist.id)
-                    Trapper:clear()
-                    if not b_page then
-                        UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(berr)), timeout = 3 })
-                        return
-                    end
-                    plugin.cache:recordBooks(b_page.items, false)
-                    plugin.cache:flush()
-                    prefetchCovers(plugin, "book", b_page.items, 9)
-                    ChapterPicker.show(plugin, {
-                        title = readlist.name,
-                        books = b_page.items,
-                        preserve_order = true,
-                    })
-                end)
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(_("Loading read lists…"))
+            local page, err = plugin.client:getReadLists()
+            Trapper:clear()
+            if not page then
+                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                return
             end
+            prefetchCovers(plugin, "readlist", page.items, 9)
 
-            local function downloadReadList(mode)
-                local space_ok, _avail_mb, space_err = plugin.queue:checkStorageSpace()
-                if not space_ok then
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Download blocked by storage guardrail:\n%1"), tostring(space_err)),
-                        timeout = 5,
-                    })
-                    return
+            local entries = {}
+            for __, rl in ipairs(page.items) do
+                local readlist = rl
+                local function openReadListBooks()
+                    plugin:runOnline(function()
+                        Trapper:wrap(function()
+                            Trapper:info(T(_("Loading read list %1…"), readlist.name))
+                            local b_page, berr = plugin.client:getBooksForReadList(readlist.id)
+                            Trapper:clear()
+                            if not b_page then
+                                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(berr)), timeout = 3 })
+                                return
+                            end
+                            plugin.cache:recordBooks(b_page.items, false)
+                            plugin.cache:flush()
+                            prefetchCovers(plugin, "book", b_page.items, 9)
+                            ChapterPicker.show(plugin, {
+                                title = readlist.name,
+                                books = b_page.items,
+                                preserve_order = true,
+                            })
+                        end)
+                    end)
                 end
-                Trapper:wrap(function()
-                    Trapper:info(T(_("Loading read list %1…"), readlist.name))
-                    local res, rerr = plugin.queue:enqueueReadList(readlist, mode)
-                    Trapper:clear()
-                    if not res then
+
+                local function downloadReadList(mode)
+                    local space_ok, _avail_mb, space_err = plugin.queue:checkStorageSpace()
+                    if not space_ok then
                         UIManager:show(InfoMessage:new{
-                            text = T(_("Failed to enqueue read list: %1"), tostring(rerr)),
-                            timeout = 4,
+                            text = T(_("Download blocked by storage guardrail:\n%1"), tostring(space_err)),
+                            timeout = 5,
                         })
                         return
                     end
-                    if res.added == 0 then
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Read List '%1': all %2 matching chapter(s) already downloaded or queued."),
-                                readlist.name, res.selected_books),
-                            timeout = 3,
-                        })
-                        return
-                    end
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Queued %1 chapter(s) from Read List '%2' (%3 skipped). Starting download…"),
-                            res.added, readlist.name, res.skipped),
-                        timeout = 2,
-                    })
-                    plugin:startQueueRunner(nil, { skip_space_check = true })
-                end)
+                    plugin:runOnline(function()
+                        Trapper:wrap(function()
+                            Trapper:info(T(_("Loading read list %1…"), readlist.name))
+                            local res, rerr = plugin.queue:enqueueReadList(readlist, mode)
+                            Trapper:clear()
+                            if not res then
+                                UIManager:show(InfoMessage:new{
+                                    text = T(_("Failed to enqueue read list: %1"), tostring(rerr)),
+                                    timeout = 4,
+                                })
+                                return
+                            end
+                            if res.added == 0 then
+                                UIManager:show(InfoMessage:new{
+                                    text = T(_("Read List '%1': all %2 matching chapter(s) already downloaded or queued."),
+                                        readlist.name, res.selected_books),
+                                    timeout = 3,
+                                })
+                                return
+                            end
+                            UIManager:show(InfoMessage:new{
+                                text = T(_("Queued %1 chapter(s) from Read List '%2' (%3 skipped). Starting download…"),
+                                    res.added, readlist.name, res.skipped),
+                                timeout = 2,
+                            })
+                            plugin:startQueueRunner(nil, { skip_space_check = true })
+                        end)
+                    end)
+                end
+
+                entries[#entries + 1] = {
+                    text = readlist.name,
+                    subtitle = T(_("%1 books"), readlist.booksCount or 0),
+                    cover_type = "readlist",
+                    cover_id = readlist.id,
+                    readlist = readlist,
+                    callback = openReadListBooks,
+                    hold_callback = function()
+                        local dlg
+                        dlg = ButtonDialog:new{
+                            title = readlist.name,
+                            buttons = {
+                                {{ text = _("⬇ Download Entire Read List (All)"), callback = function() UIManager:close(dlg); downloadReadList("all") end }},
+                                {{ text = _("⬇ Download Read List Unread"), callback = function() UIManager:close(dlg); downloadReadList("unread") end }},
+                                {{ text = _("Open Read List"), callback = function() UIManager:close(dlg); openReadListBooks() end }},
+                                {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
+                            },
+                        }
+                        UIManager:show(dlg)
+                    end,
+                }
+            end
+            if #entries == 0 then
+                entries[1] = { text = _("No read lists found.") }
             end
 
-            entries[#entries + 1] = {
-                text = readlist.name,
-                subtitle = T(_("%1 books"), readlist.booksCount or 0),
-                cover_type = "readlist",
-                cover_id = readlist.id,
-                readlist = readlist,
-                callback = openReadListBooks,
-                hold_callback = function()
-                    local dlg
-                    dlg = ButtonDialog:new{
-                        title = readlist.name,
-                        buttons = {
-                            {{ text = _("⬇ Download Entire Read List (All)"), callback = function() UIManager:close(dlg); downloadReadList("all") end }},
-                            {{ text = _("⬇ Download Read List Unread"), callback = function() UIManager:close(dlg); downloadReadList("unread") end }},
-                            {{ text = _("Open Read List"), callback = function() UIManager:close(dlg); openReadListBooks() end }},
-                            {{ text = _("Close"), callback = function() UIManager:close(dlg) end }},
-                        },
-                    }
-                    UIManager:show(dlg)
-                end,
-            }
-        end
-        if #entries == 0 then
-            entries[1] = { text = _("No read lists found.") }
-        end
-
-        local use_grid = plugin.settings:get("view_mode", "grid") == "grid"
-        local MenuClass = use_grid and KomgaGridMenu or KomgaListMenu
-        UIManager:show(MenuClass:new{
-            title = _("Read Lists (hold to download all)"),
-            item_table = entries,
-            is_borderless = true,
-            is_popout = false,
-            width = Device.screen:getWidth(),
-            height = Device.screen:getHeight(),
-            columns = plugin.settings:get("grid_columns", 3),
-            grid_rows = plugin.settings:get("grid_rows", 3),
-            list_rows = plugin.settings:get("list_rows", 6),
-            cover_cache = plugin.cover_cache,
-        })
+            local use_grid = plugin.settings:get("view_mode", "grid") == "grid"
+            local MenuClass = use_grid and KomgaGridMenu or KomgaListMenu
+            UIManager:show(MenuClass:new{
+                title = _("Read Lists (hold to download all)"),
+                item_table = entries,
+                is_borderless = true,
+                is_popout = false,
+                width = Device.screen:getWidth(),
+                height = Device.screen:getHeight(),
+                columns = plugin.settings:get("grid_columns", 3),
+                grid_rows = plugin.settings:get("grid_rows", 3),
+                list_rows = plugin.settings:get("list_rows", 6),
+                cover_cache = plugin.cover_cache,
+            })
+        end)
     end)
 end
 
@@ -976,21 +1008,23 @@ local function showBooksFeed(plugin, title, fetch_fn)
         UIManager:show(InfoMessage:new{ text = _("Configure Komga server first."), timeout = 3 })
         return
     end
-    Trapper:wrap(function()
-        Trapper:info(T(_("Loading %1…"), title))
-        local page, err = fetch_fn()
-        Trapper:clear()
-        if not page then
-            UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-            return
-        end
-        plugin.cache:recordBooks(page.items, false)
-        plugin.cache:flush()
-        prefetchCovers(plugin, "book", page.items, 9)
-        ChapterPicker.show(plugin, {
-            title = title,
-            books = page.items,
-        })
+    plugin:runOnline(function()
+        Trapper:wrap(function()
+            Trapper:info(T(_("Loading %1…"), title))
+            local page, err = fetch_fn()
+            Trapper:clear()
+            if not page then
+                UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
+                return
+            end
+            plugin.cache:recordBooks(page.items, false)
+            plugin.cache:flush()
+            prefetchCovers(plugin, "book", page.items, 9)
+            ChapterPicker.show(plugin, {
+                title = title,
+                books = page.items,
+            })
+        end)
     end)
 end
 
@@ -1175,11 +1209,13 @@ function Browser.showHub(plugin)
             text = "🔄 " .. _("Sync Offline Progress Now"),
             mandatory = T(_("%1 pending"), dirty_count),
             callback = function()
-                local res = plugin.sync_engine:flushDirtyQueue()
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Synced %1 chapter(s), %2 remaining."), res.flushed, res.remaining),
-                    timeout = 3,
-                })
+                plugin:runOnline(function()
+                    local res = plugin.sync_engine:flushDirtyQueue()
+                    UIManager:show(InfoMessage:new{
+                        text = T(_("Synced %1 chapter(s), %2 remaining."), res.flushed, res.remaining),
+                        timeout = 3,
+                    })
+                end)
             end,
         }
     end

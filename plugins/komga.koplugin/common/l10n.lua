@@ -296,6 +296,7 @@ L10n.ES = {
     ["Komga server not configured."] = "Servidor Komga no configurado.",
     ["Refused insecure HTTPS-to-HTTP redirect"] = "Redirección insegura HTTPS a HTTP bloqueada",
     ["Server redirected to Cloudflare Access login — configure CF-Access Client ID & Secret in Komga Settings"] = "El servidor redirigió al acceso de Cloudflare Access — configura CF-Access Client ID y Secret en Ajustes de Komga",
+    ["Check Kobo Wi-Fi connection and server URL"] = "Comprueba la conexión Wi-Fi del Kobo y la URL del servidor",
     ["Error: %1"] = "Error: %1",
 }
 

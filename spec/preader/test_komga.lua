@@ -517,6 +517,32 @@ test("No file binding local _ = ... shadows _ with single-underscore loop/local/
     p:close()
 end)
 
+test("Zero unexpected/undefined globals (GGET/GSET) across EVERY .lua file in komga.koplugin", function()
+    local allowed = {
+        require = true, pcall = true, xpcall = true, type = true, tostring = true, tonumber = true,
+        pairs = true, ipairs = true, next = true, setmetatable = true, getmetatable = true,
+        rawget = true, rawset = true, select = true, unpack = true, error = true, assert = true,
+        loadfile = true, setfenv = true, math = true, string = true, table = true, io = true, os = true,
+        G_reader_settings = true,
+    }
+    local p = io.popen("find " .. shellQuote(plugin_root) .. " -name '*.lua' | sort")
+    for path in p:lines() do
+        local bc = io.popen("luajit -bl " .. shellQuote(path))
+        for line in bc:lines() do
+            local g = line:match("%sGGET%s+%d+%s+%d+%s+;%s+\"([^\"]+)\"")
+            if g then
+                assertTrue(allowed[g], "Unexpected global read '" .. g .. "' in " .. path)
+            end
+            local gs = line:match("%sGSET%s+%d+%s+%d+%s+;%s+\"([^\"]+)\"")
+            if gs then
+                error("Unexpected global write '" .. gs .. "' in " .. path)
+            end
+        end
+        bc:close()
+    end
+    p:close()
+end)
+
 --------------------------------------------------------------------------------
 -- 2. Security Tests: PathUtil, Redact, URL Encoding, TLS Defaults, Sandboxed Store
 --------------------------------------------------------------------------------
@@ -1766,6 +1792,102 @@ test("Redirect Security: blocks HTTPS->HTTP downgrade, allows HTTP->HTTPS TLS up
     assertFalse(ok_loop)
     assertTrue(tostring(err_loop):find("Too many redirects", 1, true) ~= nil, "Expected Too many redirects, got: " .. tostring(err_loop))
     assertEq(loop_hops, 6, "Should stop after initial request + 5 redirects")
+end)
+
+test("Kobo Wi-Fi Lifecycle: KomgaPlugin:runOnline delegates to NetworkMgr:runWhenOnline & DNS error hint localizes", function()
+    -- 1. DNS transport error hint (EN & ES) + secret redaction
+    L10n.setLanguage("en")
+    local en_dns = KomgaClient.formatTransportError("host or service not provided, or not known (key=secret9999)", { "secret9999" })
+    assertTrue(en_dns:find("Check Kobo Wi-Fi connection and server URL", 1, true) ~= nil, "Missing EN Wi-Fi hint: " .. en_dns)
+    assertFalse(en_dns:find("secret9999", 1, true), "Secret leaked in DNS error")
+
+    L10n.setLanguage("es")
+    local es_dns = KomgaClient.formatTransportError("host not found", {})
+    assertTrue(es_dns:find("Comprueba la conexión Wi-Fi del Kobo y la URL del servidor", 1, true) ~= nil, "Missing ES Wi-Fi hint: " .. es_dns)
+
+    local non_dns = KomgaClient.formatTransportError("connection refused", {})
+    assertFalse(non_dns:find("Wi-Fi", 1, true), "Non-DNS error should not append Wi-Fi hint")
+    L10n.setLanguage(nil)
+
+    -- 2. Verify KomgaPlugin:runOnline wakes Kobo Wi-Fi via NetworkMgr:runWhenOnline when offline
+    local nm_online = false
+    local queued_cb = nil
+    local run_when_online_calls = 0
+    local fake_nm = {
+        isOnline = function() return nm_online end,
+        runWhenOnline = function(_, cb)
+            run_when_online_calls = run_when_online_calls + 1
+            queued_cb = cb
+        end,
+    }
+    local saved_preload = {}
+    local saved_loaded = {}
+    local stub_mods = {
+        ["ui/widget/confirmbox"] = {},
+        ["ui/event"] = { new = function(_, ...) return { ... } end },
+        ["ui/widget/infomessage"] = { new = function(_, t) return t end },
+        ["ui/network/manager"] = fake_nm,
+        ["ui/trapper"] = {},
+        ["ui/uimanager"] = { scheduleIn = function() end, show = function() end },
+        ["ui/widget/container/widgetcontainer"] = {
+            extend = function(cls, o) o = o or {}; o.__index = o; return setmetatable(o, { __index = cls }) end,
+        },
+        ["logger"] = { info = function() end, warn = function() end, dbg = function() end, err = function() end },
+        ["ffi/util"] = { template = function(s) return s end },
+        ["gettext"] = function(s) return s end,
+        ["device"] = { screen = nil },
+        ["ui/widget/buttondialog"] = {},
+        ["ui/widget/inputdialog"] = {},
+        ["ui/widget/multiinputdialog"] = {},
+        ["ui/widget/pathchooser"] = {},
+        ["ui/widget/spinwidget"] = {},
+        ["ui/widget/menu"] = { extend = function(_, o) return o or {} end },
+        ["ui/widget/textviewer"] = {},
+        ["ffi/blitbuffer"] = {},
+        ["ui/widget/container/centercontainer"] = {},
+        ["ui/font"] = {},
+        ["ui/widget/container/framecontainer"] = {},
+        ["ui/geometry"] = {},
+        ["ui/gesturerange"] = {},
+        ["ui/widget/horizontalgroup"] = {},
+        ["ui/widget/horizontalspan"] = {},
+        ["ui/widget/imagewidget"] = {},
+        ["ui/widget/container/inputcontainer"] = { extend = function(_, o) return o or {} end },
+        ["ui/widget/linewidget"] = {},
+        ["ui/widget/textboxwidget"] = {},
+        ["ui/widget/textwidget"] = {},
+        ["ui/widget/verticalgroup"] = {},
+        ["ui/widget/verticalspan"] = {},
+    }
+    for k, v in pairs(stub_mods) do
+        saved_preload[k] = package.preload[k]
+        saved_loaded[k] = package.loaded[k]
+        package.loaded[k] = nil
+        package.preload[k] = function() return v end
+    end
+
+    local KomgaPlugin = assert(dofile(plugin_root .. "/main.lua"))
+
+    for k in pairs(stub_mods) do
+        package.preload[k] = saved_preload[k]
+        package.loaded[k] = saved_loaded[k]
+    end
+
+    local ran = 0
+    -- Offline -> must queue via NetworkMgr:runWhenOnline, NOT run immediately!
+    nm_online = false
+    KomgaPlugin:runOnline(function() ran = ran + 1 end)
+    assertEq(run_when_online_calls, 1, "Offline runOnline must call NetworkMgr:runWhenOnline")
+    assertEq(ran, 0, "Callback must wait until Wi-Fi comes online")
+    assertTrue(type(queued_cb) == "function")
+    queued_cb()
+    assertEq(ran, 1)
+
+    -- Online -> must run immediately without calling NetworkMgr:runWhenOnline!
+    nm_online = true
+    KomgaPlugin:runOnline(function() ran = ran + 1 end)
+    assertEq(run_when_online_calls, 1, "Online runOnline must not call runWhenOnline")
+    assertEq(ran, 2)
 end)
 
 --------------------------------------------------------------------------------

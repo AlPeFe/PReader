@@ -5,6 +5,7 @@
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
 local KomgaParse = require("api/komga_parse")
+local L10n = require("common/l10n")
 local Redact = require("common/redact")
 local Retry = require("domain/retry")
 
@@ -306,6 +307,24 @@ function KomgaClient:_buildHeaders(opts)
     return headers
 end
 
+local function isDnsResolutionError(text)
+    if type(text) ~= "string" then return false end
+    local low = text:lower()
+    return low:find("host or service not provided", 1, true) ~= nil
+        or low:find("host not found", 1, true) ~= nil
+        or low:find("temporary failure in name resolution", 1, true) ~= nil
+        or low:find("no address associated with hostname", 1, true) ~= nil
+        or low:find("name or service not known", 1, true) ~= nil
+end
+
+function KomgaClient.formatTransportError(err_desc, secrets)
+    local base = Redact.truncateError(err_desc, 160, secrets)
+    if isDnsResolutionError(base) then
+        return base .. " (" .. L10n.t("Check Kobo Wi-Fi connection and server URL") .. ")"
+    end
+    return base
+end
+
 -- Low-level HTTP/HTTPS request executor using LuaSocket/LuaSec + socketutil stall timeouts.
 -- Handles HTTP 301/302/303/307/308 redirects manually (redirect = false on LuaSocket/LuaSec,
 -- avoiding LuaSec's "Redirect not supported" error!) with:
@@ -400,7 +419,7 @@ function KomgaClient:_performRequest(req_opts)
                 local err_code = code or "network error"
                 local desc = (ok_su and socketutil and socketutil.describe_error and socketutil.describe_error(err_code, block_t, total_t))
                     or tostring(err_code)
-                local safe_err = Redact.truncateError(desc, 200, secrets)
+                local safe_err = KomgaClient.formatTransportError(desc, secrets)
                 logger.warn("KomgaClient: request failed", cur_method, Redact.redactUrl(cur_url), safe_err)
                 return nil, safe_err, err_code
             end
