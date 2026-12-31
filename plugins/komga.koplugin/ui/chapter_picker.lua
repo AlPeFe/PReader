@@ -9,6 +9,7 @@ local ConfirmBox = require("ui/widget/confirmbox")
 local Device = require("device")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
+local NetworkMgr = require("ui/network/manager")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
 local T = require("ffi/util").template
@@ -489,6 +490,7 @@ function ChapterPicker.show(plugin, opts)
                 subtitle = formatChapterSubtitle(book, is_dl),
                 cover_type = "book",
                 cover_id = book.id,
+                last_modified = book.lastModified or "",
                 select_id = book.id,
                 downloaded_badge = is_dl and "↓" or nil,
                 status_badge = formatChapterStatusBadge(book),
@@ -537,6 +539,22 @@ function ChapterPicker.show(plugin, opts)
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),
             cover_cache = plugin.cover_cache,
+            on_page_changed = function(missing_entries, _start_idx, _end_idx, attempted_keys)
+                if offline_only or not plugin.client or not plugin.cover_cache then
+                    return 0
+                end
+                if not plugin.settings:get("cache_covers", true) then
+                    return 0
+                end
+                if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+                    return 0
+                end
+                local res = plugin.cover_cache:fetchMissingForEntries(plugin.client, missing_entries, {
+                    attempted = attempted_keys,
+                    never_update = plugin.settings:get("never_update_covers", false),
+                })
+                return res and res.fetched or 0
+            end,
             select_mode = select_mode,
             selected_ids = selected_ids,
             title_bar_left_icon = "appbar.menu",

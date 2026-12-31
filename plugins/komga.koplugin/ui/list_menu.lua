@@ -109,14 +109,18 @@ function KomgaListItem:init()
         end
 
         if cover_path then
-            cover_widget = ImageWidget:new{
+            local ok_img, img_w = pcall(ImageWidget.new, ImageWidget, {
                 file = cover_path,
                 width = cover_w,
                 height = cover_h,
                 scale_factor = 0,
                 alpha = true,
-            }
-        else
+            })
+            if ok_img and img_w then
+                cover_widget = img_w
+            end
+        end
+        if not cover_widget then
             cover_widget = FrameContainer:new{
                 bordersize = 0,
                 padding = 0,
@@ -300,7 +304,26 @@ local KomgaListMenu = Menu:extend{
     cover_cache = nil,
     selected_ids = nil,
     select_mode = false,
+    on_page_changed = nil,
+    sync_cover_fetch = false,
 }
+
+function KomgaListMenu:_cancelCoverFetch()
+    if self._cover_fetch_task then
+        if UIManager and UIManager.unschedule then
+            pcall(UIManager.unschedule, UIManager, self._cover_fetch_task)
+        end
+        self._cover_fetch_task = nil
+    end
+end
+
+function KomgaListMenu:onCloseWidget()
+    self._closed = true
+    self:_cancelCoverFetch()
+    if Menu.onCloseWidget then
+        Menu.onCloseWidget(self)
+    end
+end
 
 function KomgaListMenu:_recalculateDimen()
     local Screen = getScreen()
@@ -358,9 +381,24 @@ function KomgaListMenu:updateItems(select_number)
     })
 
     local idx_offset = (self.page - 1) * self.perpage
+    local start_idx = idx_offset + 1
+    local end_idx = math.min(#self.item_table, idx_offset + self.perpage)
+    local missing_covers = {}
+    self._attempted_cover_keys = self._attempted_cover_keys or {}
+
     for row = 1, self.perpage do
         local entry = self.item_table[idx_offset + row]
         if entry then
+            if entry.cover_id and entry.cover_type then
+                local ckey = tostring(entry.cover_type) .. "_" .. tostring(entry.cover_id)
+                local has_cover = entry.cover_path
+                    or (self.cover_cache and self.cover_cache:getCoverPath(entry.cover_type, entry.cover_id))
+                if has_cover then
+                    entry.cover_path = has_cover
+                elseif not self._attempted_cover_keys[ckey] then
+                    missing_covers[#missing_covers + 1] = entry
+                end
+            end
             local list_item = KomgaListItem:new{
                 entry = entry,
                 width = self.item_width,
@@ -379,6 +417,29 @@ function KomgaListMenu:updateItems(select_number)
         local refresh_dimen = old_dimen and old_dimen:combine(self.dimen) or self.dimen
         return "ui", refresh_dimen
     end)
+
+    if #missing_covers > 0 and type(self.on_page_changed) == "function"
+        and not self._skip_cover_fetch and not self._closed then
+        self:_cancelCoverFetch()
+        local target_page = self.page
+        local function fetchVisible()
+            self._cover_fetch_task = nil
+            if self._closed or self.page ~= target_page then return end
+            local ok_f, fetched = pcall(self.on_page_changed, missing_covers, start_idx, end_idx, self._attempted_cover_keys)
+            if ok_f and tonumber(fetched) and tonumber(fetched) > 0
+                and not self._closed and self.page == target_page then
+                self._skip_cover_fetch = true
+                pcall(self.updateItems, self, select_number)
+                self._skip_cover_fetch = false
+            end
+        end
+        if self.sync_cover_fetch or not (UIManager and UIManager.scheduleIn) then
+            fetchVisible()
+        else
+            self._cover_fetch_task = fetchVisible
+            UIManager:scheduleIn(0.05, fetchVisible)
+        end
+    end
 end
 
 function KomgaListMenu:onMenuSelect(item)

@@ -151,8 +151,13 @@ function LibraryGridItem:init()
     end
 
     local cover_path = entry.cover_path
-    if not cover_path and entry.resolve_cover then
-        cover_path = entry.resolve_cover()
+    if not cover_path and not entry._cover_attempted and type(entry.resolve_cover) == "function" then
+        entry._cover_attempted = true
+        local ok_cov, resolved = pcall(entry.resolve_cover)
+        if ok_cov and type(resolved) == "string" and resolved ~= "" then
+            cover_path = resolved
+            entry.cover_path = resolved
+        end
     end
 
     local cover_widget
@@ -321,8 +326,13 @@ function LibraryListItem:init()
     local row_parts = { align = "center" }
     if show_cover then
         local cover_path = entry.cover_path
-        if not cover_path and entry.resolve_cover then
-            cover_path = entry.resolve_cover()
+        if not cover_path and not entry._cover_attempted and type(entry.resolve_cover) == "function" then
+            entry._cover_attempted = true
+            local ok_cov, resolved = pcall(entry.resolve_cover)
+            if ok_cov and type(resolved) == "string" and resolved ~= "" then
+                cover_path = resolved
+                entry.cover_path = resolved
+            end
         end
         local cw
         if cover_path then

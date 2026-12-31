@@ -251,6 +251,56 @@ function CoverCache:fetchCover(client, kind, id, last_modified, opts)
     return self:putCover(kind, id, bytes, last_modified)
 end
 
+-- Fetch missing covers for a visible page slice of menu entries (e.g. Page 2, 3, ... in Grid/List).
+-- Populates `entry.cover_path` in-place, skips already-cached covers with ZERO network calls,
+-- tracks attempted keys to prevent infinite retry loops on 404s, and flushes the index once.
+function CoverCache:fetchMissingForEntries(client, entries, opts)
+    opts = opts or {}
+    local attempted = opts.attempted
+    local never_update = opts.never_update == true
+    local result = { fetched = 0, hits = 0, failed = 0, skipped = 0 }
+    if type(entries) ~= "table" or #entries == 0 then
+        return result
+    end
+
+    for _, entry in ipairs(entries) do
+        if type(entry) == "table" and entry.cover_type and entry.cover_id then
+            local key = tostring(entry.cover_type) .. "_" .. tostring(entry.cover_id)
+            local cached = self:getCoverPath(entry.cover_type, entry.cover_id)
+            if cached then
+                entry.cover_path = cached
+                result.hits = result.hits + 1
+            elseif attempted and attempted[key] then
+                result.skipped = result.skipped + 1
+            elseif client then
+                if attempted then attempted[key] = true end
+                local ok_call, path = pcall(
+                    self.fetchCover,
+                    self,
+                    client,
+                    entry.cover_type,
+                    entry.cover_id,
+                    entry.last_modified or "",
+                    { never_update = never_update }
+                )
+                if ok_call and path then
+                    entry.cover_path = path
+                    result.fetched = result.fetched + 1
+                else
+                    result.failed = result.failed + 1
+                end
+            else
+                result.skipped = result.skipped + 1
+            end
+        end
+    end
+
+    if self.dirty then
+        self:flushIndex()
+    end
+    return result
+end
+
 -- Save `.cover.jpg` inside a series download folder so KOReader CoverBrowser renders the series cover!
 function CoverCache:saveSeriesFolderCover(client, series_id, series_dir, last_modified)
     if type(series_dir) ~= "string" or series_dir == "" then

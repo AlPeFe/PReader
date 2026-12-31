@@ -80,6 +80,26 @@ local function prefetchCovers(plugin, kind, items, limit)
     end
 end
 
+-- Build a reusable per-page cover loader for KomgaGridMenu / KomgaListMenu (loads covers for Page 2, 3, ... N!).
+local function makeCoverPageHandler(plugin, offline_only)
+    return function(missing_entries, _start_idx, _end_idx, attempted_keys)
+        if offline_only or not plugin.client or not plugin.cover_cache then
+            return 0
+        end
+        if not plugin.settings:get("cache_covers", true) then
+            return 0
+        end
+        if NetworkMgr and NetworkMgr.isOnline and not NetworkMgr:isOnline() then
+            return 0
+        end
+        local res = plugin.cover_cache:fetchMissingForEntries(plugin.client, missing_entries, {
+            attempted = attempted_keys,
+            never_update = plugin.settings:get("never_update_covers", false),
+        })
+        return res and res.fetched or 0
+    end
+end
+
 -- Show Series Details & Synopsis viewer
 local function showSeriesDetails(series, downloaded_count)
     local lines = {
@@ -462,6 +482,7 @@ function Browser.showSeriesView(plugin, opts)
                 subtitle = seriesSubtitle(series, dl_count),
                 cover_type = "series",
                 cover_id = series.id,
+                last_modified = series.lastModified or "",
                 select_id = series.id,
                 subscribed = plugin.cache:isSubscribed(series.id),
                 progress_ratio = progress_ratio,
@@ -643,6 +664,7 @@ function Browser.showSeriesView(plugin, opts)
             grid_rows = plugin.settings:get("grid_rows", 3),
             list_rows = plugin.settings:get("list_rows", 6),
             cover_cache = plugin.cover_cache,
+            on_page_changed = makeCoverPageHandler(plugin, offline_only),
             select_mode = select_mode,
             selected_ids = selected_ids,
             title_bar_left_icon = "appbar.menu",
@@ -811,6 +833,7 @@ local function showCollections(plugin)
                     subtitle = T(_("%1 series"), col.seriesCount or 0),
                     cover_type = "collection",
                     cover_id = col.id,
+                    last_modified = col.lastModified or "",
                     collection = col,
                     callback = function()
                         Browser.showSeriesView(plugin, {
@@ -871,6 +894,7 @@ local function showCollections(plugin)
                 grid_rows = plugin.settings:get("grid_rows", 3),
                 list_rows = plugin.settings:get("list_rows", 6),
                 cover_cache = plugin.cover_cache,
+                on_page_changed = makeCoverPageHandler(plugin, false),
             })
         end)
     end)
@@ -963,6 +987,7 @@ local function showReadLists(plugin)
                     subtitle = T(_("%1 books"), readlist.booksCount or 0),
                     cover_type = "readlist",
                     cover_id = readlist.id,
+                    last_modified = readlist.lastModified or "",
                     readlist = readlist,
                     callback = openReadListBooks,
                     hold_callback = function()
@@ -997,6 +1022,7 @@ local function showReadLists(plugin)
                 grid_rows = plugin.settings:get("grid_rows", 3),
                 list_rows = plugin.settings:get("list_rows", 6),
                 cover_cache = plugin.cover_cache,
+                on_page_changed = makeCoverPageHandler(plugin, false),
             })
         end)
     end)

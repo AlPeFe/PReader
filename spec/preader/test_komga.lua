@@ -1890,6 +1890,199 @@ test("Kobo Wi-Fi Lifecycle: KomgaPlugin:runOnline delegates to NetworkMgr:runWhe
     assertEq(ran, 2)
 end)
 
+test("KILLER UX v3.0.5: Multi-page cover loading (Page 1 -> Page 2 -> Page 3 -> Page 1 cache hit) in Grid & List menus", function()
+    -- Seed 20 series on the live mock server (spans 3 pages in 3x3 Grid & 4 pages in 6-row List!)
+    local mp_entries = {}
+    for i = 1, 20 do
+        local sid = string.format("ser-mp-%02d", i)
+        local created, cerr = client:requestJson(BASE_URL .. "/__mock/add_series", {
+            method = "POST",
+            body = { id = sid, title = string.format("Manga Series %02d", i) },
+            no_retry = true,
+        })
+        assertTrue(created and created.id == sid, "Failed to seed " .. sid .. ": " .. tostring(cerr))
+        mp_entries[i] = {
+            text = created.metadata.title,
+            subtitle = "5 ch",
+            cover_type = "series",
+            cover_id = sid,
+            last_modified = created.lastModified,
+        }
+    end
+
+    local mp_cc = CoverCache.new{ covers_dir = TEST_TMP .. "/mp_covers", max_files = 100, max_bytes = 5 * 1024 * 1024 }
+    local page_handler = function(missing, _s, _e, attempted)
+        local r = mp_cc:fetchMissingForEntries(client, missing, { attempted = attempted })
+        return r.fetched
+    end
+
+    -- Minimal KOReader UI widget stubs to run real KomgaGridMenu & KomgaListMenu updateItems()!
+    local scheduled = {}
+    local saved_preload, saved_loaded = {}, {}
+    local mkSimpleWidget = function()
+        local W = {}
+        W.__index = W
+        function W:extend(o) o = o or {}; o.__index = o; return setmetatable(o, { __index = self }) end
+        function W:new(o)
+            o = setmetatable(o or {}, { __index = self })
+            if o.init then o:init() end
+            return o
+        end
+        function W:getSize() return { w = 100, h = 40 } end
+        function W:paintTo() end
+        function W:clear() for i = #self, 1, -1 do self[i] = nil end end
+        function W:resetLayout() end
+        return W
+    end
+    local MenuBase = mkSimpleWidget()
+    function MenuBase:updatePageInfo() end
+    function MenuBase:onCloseWidget() end
+
+    local ui_stubs = {
+        ["ffi/blitbuffer"] = { COLOR_WHITE = 1, COLOR_BLACK = 0, COLOR_GRAY = 2, COLOR_GRAY_9 = 3, COLOR_GRAY_3 = 4, COLOR_LIGHT_GRAY = 5 },
+        ["ui/widget/container/centercontainer"] = mkSimpleWidget(),
+        ["device"] = { screen = { getWidth = function() return 1072 end, getHeight = function() return 1448 end, scaleBySize = function(_, n) return n end } },
+        ["ui/font"] = { getFace = function() return {} end },
+        ["ui/widget/container/framecontainer"] = mkSimpleWidget(),
+        ["ui/geometry"] = { new = function(_, o) o = o or {}; o.copy = function(s) return s end; o.combine = function(s) return s end; return o end },
+        ["ui/gesturerange"] = mkSimpleWidget(),
+        ["ui/widget/horizontalgroup"] = mkSimpleWidget(),
+        ["ui/widget/horizontalspan"] = mkSimpleWidget(),
+        ["ui/widget/imagewidget"] = mkSimpleWidget(),
+        ["ui/widget/container/inputcontainer"] = mkSimpleWidget(),
+        ["ui/widget/linewidget"] = mkSimpleWidget(),
+        ["ui/widget/menu"] = MenuBase,
+        ["ui/widget/textboxwidget"] = mkSimpleWidget(),
+        ["ui/widget/textwidget"] = mkSimpleWidget(),
+        ["ui/uimanager"] = {
+            setDirty = function() end,
+            scheduleIn = function(_, _delay, fn) scheduled[#scheduled + 1] = fn end,
+            unschedule = function(_, fn)
+                for idx = #scheduled, 1, -1 do
+                    if scheduled[idx] == fn then table.remove(scheduled, idx) end
+                end
+            end,
+        },
+        ["ui/widget/verticalgroup"] = mkSimpleWidget(),
+        ["ui/widget/verticalspan"] = mkSimpleWidget(),
+    }
+    for k, v in pairs(ui_stubs) do
+        saved_preload[k] = package.preload[k]
+        saved_loaded[k] = package.loaded[k]
+        package.loaded[k] = nil
+        package.preload[k] = function() return v end
+    end
+    package.loaded["ui/grid_menu"] = nil
+    package.loaded["ui/list_menu"] = nil
+    local KomgaGridMenu = require("ui/grid_menu")
+    local KomgaListMenu = require("ui/list_menu")
+
+    local function drainScheduled()
+        while #scheduled > 0 do
+            local fn = table.remove(scheduled, 1)
+            fn()
+        end
+    end
+
+    local grid = KomgaGridMenu:new{
+        columns = 3,
+        grid_rows = 3,
+        page = 1,
+        item_table = mp_entries,
+        inner_dimen = { w = 1072, h = 1300 },
+        item_group = mkSimpleWidget():new{},
+        cover_cache = mp_cc,
+        on_page_changed = page_handler,
+    }
+
+    -- Page 1 (items 1..9)
+    grid:updateItems()
+    drainScheduled()
+    for i = 1, 9 do
+        assertTrue(mp_entries[i].cover_path ~= nil and fileExists(mp_entries[i].cover_path),
+            "Page 1 item " .. i .. " cover must be cached on disk")
+    end
+    assertEq(mp_entries[10].cover_path, nil, "Page 2 item 10 should not be fetched while still on Page 1")
+
+    -- Turn to Page 2 (items 10..18)
+    grid.page = 2
+    grid:updateItems()
+    drainScheduled()
+    for i = 10, 18 do
+        assertTrue(mp_entries[i].cover_path ~= nil and fileExists(mp_entries[i].cover_path),
+            "Page 2 item " .. i .. " cover must be fetched & cached on disk!")
+    end
+    assertEq(mp_entries[19].cover_path, nil, "Page 3 item 19 should not be fetched while on Page 2")
+
+    -- Turn to Page 3 (items 19..20)
+    grid.page = 3
+    grid:updateItems()
+    drainScheduled()
+    for i = 19, 20 do
+        assertTrue(mp_entries[i].cover_path ~= nil and fileExists(mp_entries[i].cover_path),
+            "Page 3 item " .. i .. " cover must be fetched & cached on disk!")
+    end
+    assertEq(grid:getPageNumber(10), 2, "getPageNumber(10) in 3x3 grid must be page 2")
+    assertEq(grid:getPageNumber(19), 3, "getPageNumber(19) in 3x3 grid must be page 3")
+
+    -- Flip BACK to Page 1 -> MUST hit disk cache with ZERO additional HTTP thumbnail requests!
+    grid.page = 1
+    grid:updateItems()
+    drainScheduled()
+    local st_after = client:requestJson(BASE_URL .. "/__mock/stats", { no_retry = true })
+    for i = 1, 20 do
+        local key = string.format("series_ser-mp-%02d", i)
+        assertEq(st_after.thumbnail_request_counts[key], 1,
+            "Cover " .. key .. " must be fetched exactly once (no re-fetch on flip-back)")
+    end
+    grid:onCloseWidget()
+
+    -- Also verify KomgaListMenu fetches covers on Page 2 (items 7..12) using a fresh CoverCache!
+    local mp_cc_list = CoverCache.new{ covers_dir = TEST_TMP .. "/mp_covers_list", max_files = 100 }
+    local list_entries = {}
+    for i = 1, 14 do
+        list_entries[i] = {
+            text = string.format("List Manga %02d", i),
+            subtitle = "5 ch",
+            cover_type = "series",
+            cover_id = string.format("ser-mp-%02d", i),
+            last_modified = "2026-03-02T10:00:00Z",
+        }
+    end
+    local list_menu = KomgaListMenu:new{
+        list_rows = 6,
+        page = 1,
+        item_table = list_entries,
+        inner_dimen = { w = 1072, h = 1300 },
+        item_group = mkSimpleWidget():new{},
+        cover_cache = mp_cc_list,
+        on_page_changed = function(missing, _s, _e, attempted)
+            local r = mp_cc_list:fetchMissingForEntries(client, missing, { attempted = attempted })
+            return r.fetched
+        end,
+    }
+    list_menu:updateItems()
+    drainScheduled()
+    assertTrue(list_entries[1].cover_path ~= nil and fileExists(list_entries[1].cover_path))
+    assertEq(list_entries[7].cover_path, nil)
+    list_menu.page = 2
+    list_menu:updateItems()
+    drainScheduled()
+    for i = 7, 12 do
+        assertTrue(list_entries[i].cover_path ~= nil and fileExists(list_entries[i].cover_path),
+            "List Page 2 item " .. i .. " cover must be fetched!")
+    end
+    list_menu:onCloseWidget()
+
+    -- Restore package state cleanly
+    for k in pairs(ui_stubs) do
+        package.preload[k] = saved_preload[k]
+        package.loaded[k] = saved_loaded[k]
+    end
+    package.loaded["ui/grid_menu"] = nil
+    package.loaded["ui/list_menu"] = nil
+end)
+
 --------------------------------------------------------------------------------
 -- Summary & Exit
 --------------------------------------------------------------------------------

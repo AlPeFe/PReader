@@ -1041,6 +1041,200 @@ test("PluginLoader boot simulation: main.lua loads, restores package.path, and i
     end
 end)
 
+test("Multi-page covers: LibraryGridMenu resolves & displays covers across Page 1, Page 2, Page 3 (Grid & List) without re-extracting on flip-back", function()
+    local saved_path = package.path
+    local stub_mods = {}
+    local function stub(name, mod)
+        stub_mods[name] = package.loaded[name]
+        package.loaded[name] = mod
+    end
+
+    local fake_screen = {
+        scaleBySize = function(_, n) return n end,
+        getWidth = function() return 1072 end,
+        getHeight = function() return 1448 end,
+    }
+    local function makeWidgetClass()
+        local cls = {}
+        cls.__index = cls
+        function cls:extend(o)
+            o = o or {}
+            setmetatable(o, self)
+            o.__index = o
+            return o
+        end
+        function cls:new(o)
+            o = o or {}
+            setmetatable(o, self)
+            if o.init then o:init() end
+            return o
+        end
+        function cls:getSize() return { w = self.w or 100, h = self.h or 40 } end
+        function cls:copy() return { w = self.w or 1072, h = self.h or 1448, combine = function(a) return a end } end
+        function cls:clear()
+            for i = #self, 1, -1 do self[i] = nil end
+        end
+        function cls:resetLayout() end
+        function cls:updatePageInfo() end
+        return cls
+    end
+
+    local rendered_cover_files = {}
+    local ImageWidgetStub = makeWidgetClass()
+    function ImageWidgetStub:init()
+        rendered_cover_files[#rendered_cover_files + 1] = self.file
+    end
+
+    stub("device", { screen = fake_screen, home_dir = "/tmp" })
+    stub("ffi/blitbuffer", {
+        COLOR_WHITE = 1, COLOR_BLACK = 0, COLOR_GRAY = 2,
+        COLOR_LIGHT_GRAY = 3, COLOR_DARK_GRAY = 4, COLOR_GRAY_E = 5,
+    })
+    stub("ui/geometry", makeWidgetClass())
+    stub("ui/gesturerange", makeWidgetClass())
+    stub("ui/font", { getFace = function() return {} end })
+    stub("ui/uimanager", { show = function() end, close = function() end, setDirty = function() end })
+    for _, wname in ipairs({
+        "ui/widget/container/widgetcontainer",
+        "ui/widget/container/centercontainer",
+        "ui/widget/container/framecontainer",
+        "ui/widget/container/inputcontainer",
+        "ui/widget/horizontalgroup",
+        "ui/widget/horizontalspan",
+        "ui/widget/verticalgroup",
+        "ui/widget/verticalspan",
+        "ui/widget/linewidget",
+        "ui/widget/menu",
+        "ui/widget/textboxwidget",
+        "ui/widget/textwidget",
+    }) do
+        stub(wname, makeWidgetClass())
+    end
+    stub("ui/widget/imagewidget", ImageWidgetStub)
+
+    -- Create 21 genuine CBZ series files (3 grid pages at 3x3 = 9 + 9 + 3)
+    local base_dir = "/tmp/preader_lib_multipage_test_" .. tostring(os.time())
+    local manga_dir = base_dir .. "/Manga"
+    local covers_dir = base_dir .. "/covers"
+    PathUtil.ensureDir(manga_dir)
+    PathUtil.ensureDir(covers_dir)
+
+    local fake_jpg = "\255\216\255\224\000\016JFIF\000\001\001\000\000\001\000\001\000\000"
+    local cache = CoverCache.new({ covers_dir = covers_dir, max_mb = 16, max_files = 100 })
+    local resolve_calls = {}
+    local item_table = {}
+    local created_paths = {}
+
+    for i = 1, 21 do
+        local sdir = string.format("%s/Series %02d", manga_dir, i)
+        PathUtil.ensureDir(sdir)
+        local cbz = string.format("%s/Cap 01.cbz", sdir)
+        writeStoredZip(cbz, {
+            { name = "001.jpg", data = fake_jpg .. string.format("SERIES_%02d", i) },
+        })
+        created_paths[#created_paths + 1] = cbz
+
+        local card = {
+            type = "series",
+            id = string.format("series_%02d", i),
+            title = string.format("Series %02d", i),
+            primary_dir = sdir,
+            representative_path = cbz,
+            format_badge = "MANGA",
+        }
+        resolve_calls[i] = 0
+        item_table[i] = {
+            text = card.title,
+            title = card.title,
+            format_badge = "MANGA",
+            resolve_cover = function()
+                resolve_calls[i] = resolve_calls[i] + 1
+                return cache:resolveCover(card, { skip_document_registry = true })
+            end,
+        }
+    end
+
+    -- Load LibraryGridMenu fresh under stubs
+    local prev_gm = package.loaded["lib_ui/grid_menu"]
+    package.loaded["lib_ui/grid_menu"] = nil
+    package.path = plugin_root .. "/?.lua;" .. saved_path
+    local LibraryGridMenu = require("lib_ui/grid_menu")
+    package.path = saved_path
+
+    local menu = LibraryGridMenu:new{
+        item_table = item_table,
+        view_mode = "grid",
+        columns = 3,
+        grid_rows = 3,
+        list_rows = 7,
+        page = 1,
+        inner_dimen = { w = 1072, h = 1448 },
+        item_group = makeWidgetClass():new{},
+        content_group = makeWidgetClass():new{},
+        is_borderless = true,
+        no_title = true,
+    }
+
+    -- Page 1 (items 1..9)
+    rendered_cover_files = {}
+    menu.page = 1
+    menu:updateItems(1)
+    assertEq(menu.page_num, 3, "21 items at 3x3 = 3 pages")
+    assertEq(#rendered_cover_files, 9, "Page 1 rendered 9 covers")
+    for i = 1, 9 do
+        assertEq(resolve_calls[i], 1, "Page 1 item resolved once: " .. i)
+        assert(item_table[i].cover_path ~= nil, "Page 1 item cover_path populated: " .. i)
+    end
+    for i = 10, 21 do
+        assertEq(resolve_calls[i], 0, "Page 2/3 items not yet resolved on Page 1: " .. i)
+    end
+
+    -- Page 2 (items 10..18)
+    rendered_cover_files = {}
+    menu.page = 2
+    menu:updateItems(1)
+    assertEq(#rendered_cover_files, 9, "Page 2 rendered 9 covers")
+    for i = 10, 18 do
+        assertEq(resolve_calls[i], 1, "Page 2 item resolved once: " .. i)
+        assert(item_table[i].cover_path ~= nil, "Page 2 item cover_path populated: " .. i)
+        assert(io.open(item_table[i].cover_path, "rb") ~= nil, "Page 2 cover exists on disk: " .. i)
+    end
+
+    -- Page 3 (items 19..21)
+    rendered_cover_files = {}
+    menu.page = 3
+    menu:updateItems(1)
+    assertEq(#rendered_cover_files, 3, "Page 3 rendered remaining 3 covers")
+    for i = 19, 21 do
+        assertEq(resolve_calls[i], 1, "Page 3 item resolved once: " .. i)
+        assert(item_table[i].cover_path ~= nil, "Page 3 item cover_path populated: " .. i)
+    end
+
+    -- Flip back to Page 1 -> ZERO re-extractions (memoized cover_path reused!)
+    rendered_cover_files = {}
+    menu.page = 1
+    menu:updateItems(1)
+    assertEq(#rendered_cover_files, 9, "Page 1 flip-back still renders all 9 covers")
+    for i = 1, 9 do
+        assertEq(resolve_calls[i], 1, "Page 1 item NOT re-extracted on flip-back: " .. i)
+    end
+
+    -- Switch to List view on Page 2 (items 8..14 at 7 rows/page) -> renders all 7 covers!
+    rendered_cover_files = {}
+    menu.view_mode = "list"
+    menu.page = 2
+    menu:updateItems(1)
+    assertEq(#rendered_cover_files, 7, "List view Page 2 renders all 7 covers")
+
+    -- Cleanup
+    cache:clear()
+    for _, p in ipairs(created_paths) do os.remove(p) end
+    package.loaded["lib_ui/grid_menu"] = prev_gm
+    for k, prev in pairs(stub_mods) do
+        package.loaded[k] = prev
+    end
+end)
+
 --------------------------------------------------------------------------------
 -- Summary
 --------------------------------------------------------------------------------

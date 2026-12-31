@@ -50,6 +50,7 @@ class MockKomgaState:
 
     def reset(self):
         self.file_request_counts = {}
+        self.thumbnail_request_counts = {}
         self.page_requests = []
         self.last_headers = {}
         self.required_cf_id = None
@@ -392,6 +393,7 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         if path == "/__mock/stats":
             self._send_json(200, {
                 "file_request_counts": STATE.file_request_counts,
+                "thumbnail_request_counts": STATE.thumbnail_request_counts,
                 "page_requests": STATE.page_requests,
                 "last_headers": STATE.last_headers,
             })
@@ -435,6 +437,8 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"content": books, "totalPages": 1, "totalElements": len(books), "number": 0})
                 return
             if parts[1] == "thumbnail":
+                key = f"series_{sid}"
+                STATE.thumbnail_request_counts[key] = STATE.thumbnail_request_counts.get(key, 0) + 1
                 self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
                 return
 
@@ -480,6 +484,8 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"content": items, "totalPages": 1, "totalElements": len(items), "number": 0})
                 return
             if parts[1] == "thumbnail":
+                key = f"readlist_{rid}"
+                STATE.thumbnail_request_counts[key] = STATE.thumbnail_request_counts.get(key, 0) + 1
                 self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
                 return
 
@@ -532,6 +538,8 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, book["media"]["mediaType"], payload)
                 return
             if parts[1] == "thumbnail":
+                key = f"book_{bid}"
+                STATE.thumbnail_request_counts[key] = STATE.thumbnail_request_counts.get(key, 0) + 1
                 self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
                 return
             if parts[1] == "pages":
@@ -572,6 +580,35 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
             STATE.required_cf_id = cid if cid else None
             STATE.required_cf_secret = csec if csec else None
             self._send_json(200, {"ok": True, "enabled": bool(STATE.required_cf_id or STATE.required_cf_secret)})
+            return
+
+        if path == "/__mock/add_series":
+            body = self._read_json_body()
+            sid = body["id"]
+            title = body.get("title", sid)
+            STATE.series[sid] = {
+                "id": sid,
+                "libraryId": body.get("libraryId", "lib-manga"),
+                "name": title,
+                "lastModified": body.get("lastModified", "2026-03-02T10:00:00Z"),
+                "booksCount": int(body.get("booksCount", 5)),
+                "booksReadCount": 0,
+                "booksUnreadCount": int(body.get("booksCount", 5)),
+                "booksInProgressCount": 0,
+                "oneshot": False,
+                "metadata": {
+                    "title": title,
+                    "titleSort": title,
+                    "status": "ONGOING",
+                    "summary": f"Series {title}",
+                    "readingDirection": "RIGHT_TO_LEFT",
+                    "genres": [],
+                    "tags": [],
+                },
+                "booksMetadata": {"authors": []},
+            }
+            STATE.series_books_order.setdefault(sid, [])
+            self._send_json(201, STATE.series[sid])
             return
 
         if path == "/__mock/add_chapter":
