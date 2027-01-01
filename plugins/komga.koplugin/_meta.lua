@@ -2,10 +2,10 @@
 -- PReader Komga Manga Extension
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
-local _ = require("gettext")
+local ok, L10n = pcall(require, "common/l10n")
+local _ = ok and type(L10n) == "table" and L10n.t or require("gettext")
 
 return {
-    name = "komga",
     fullname = _("Komga Manga"),
-    description = _([[Browse, batch-download entire manga series, cache color covers, and two-way sync reading progress with a Komga server — online and offline.]]),
+    description = _("Browse your Komga server, read manga online or download it, and keep your reading progress in sync."),
 }

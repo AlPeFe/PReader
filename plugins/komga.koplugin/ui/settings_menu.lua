@@ -1,782 +1,668 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- PReader Komga Manga Extension — Settings Menu Builder
--- Masked API key / password inputs, Basic Auth API key generator (never persists password!),
--- strict TLS toggle, download dir & naming templates, sync, prefetch, cleanup, and cache management.
+-- PReader Komga Manga Extension — Settings
+-- `show` presents the settings full screen from the hub; `buildMenuTable` keeps KOReader's touch menu
+-- format. Keys and passwords use masked inputs; the login password is never stored.
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
 local ConfirmBox = require("ui/widget/confirmbox")
-local InfoMessage = require("ui/widget/infomessage")
-local InputDialog = require("ui/widget/inputdialog")
+local Device = require("device")
+local Menu = require("ui/widget/menu")
 local MultiInputDialog = require("ui/widget/multiinputdialog")
 local PathChooser = require("ui/widget/pathchooser")
 local SpinWidget = require("ui/widget/spinwidget")
-local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
-local T = require("ffi/util").template
 
 local L10n = require("common/l10n")
 local _ = L10n.t
+local Feedback = require("ui/feedback")
 local KomgaClient = require("api/komga_client")
 local KomgaParse = require("api/komga_parse")
+local Messages = require("common/messages")
 local NameTemplate = require("domain/name_template")
+local TextFilter = require("common/textfilter")
 
 local SettingsMenu = {}
 
-local function formatBytes(bytes)
-    bytes = tonumber(bytes) or 0
-    if bytes >= 1024 * 1024 then
-        return string.format("%.1f MB", bytes / (1024 * 1024))
-    elseif bytes >= 1024 then
-        return string.format("%.0f KB", bytes / 1024)
-    end
-    return tostring(bytes) .. " B"
-end
+local trim = TextFilter.trim
 
 local function maskKey(key)
-    if type(key) ~= "string" or key == "" then return _("(not set)") end
+    if type(key) ~= "string" or key == "" then return _("not set") end
     if #key <= 6 then return "••••••" end
     return key:sub(1, 3) .. "••••••" .. key:sub(-3)
 end
 
-function SettingsMenu.buildMenuTable(plugin)
-    local s = plugin.settings
+local function displayUrl(url)
+    if type(url) ~= "string" or url == "" or url == "https://" or url == "http://" then return "" end
+    return url
+end
 
-    local function promptServerUrl(touchmenu_instance)
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Komga Server URL"),
-            description = _("Defaults to https:// if no scheme is given."),
-            input = s:get("server_url", "https://"),
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local raw = dlg:getInputText()
-                        UIManager:close(dlg)
-                        local norm = KomgaParse.normalizeBase(raw)
-                        s:set("server_url", norm ~= "" and norm or "https://")
-                        s:save()
-                        plugin:rebuildClient()
-                        if touchmenu_instance then touchmenu_instance:updateItems() end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
+-- Values stored in the settings file -> words for the reader, in the order a tap cycles through.
+local IMAGE_FORMATS = {
+    { "jpeg", function() return "JPEG" end },
+    { "png", function() return "PNG" end },
+    { "off", function() return _("Off") end },
+}
+local PULL_MODES = {
+    { "prompt", function() return _("Ask first") end },
+    { "silent", function() return _("Automatic") end },
+    { "off", function() return _("Never") end },
+}
+
+local function choiceLabel(choices, current)
+    for __, c in ipairs(choices) do
+        if c[1] == current then return c[2]() end
     end
+    return choices[1][2]()
+end
 
-    local function promptApiKey(touchmenu_instance)
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Komga API Key"),
-            description = _("Enter your Komga API Key (masked input)."),
-            input = s:get("api_key", ""),
-            text_type = "password",
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local key = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dlg)
+local function nextChoice(choices, current)
+    for i, c in ipairs(choices) do
+        if c[1] == current then return choices[i % #choices + 1][1] end
+    end
+    return choices[1][1]
+end
+
+-- Check the connection and tell the result. on_ok runs only when it worked.
+local function testConnection(plugin, on_ok)
+    if Feedback.needsServer(plugin) then return end
+    Feedback.load(plugin, _("Checking the connection…"), function()
+        local ok, res = plugin.client:ping()
+        if not ok then return nil, res end
+        return type(res) == "table" and res or {}
+    end, function(user)
+        local name = user.email or user.id
+        Feedback.info(name and L10n.f("Connected as %1.", name) or _("Connected."))
+        if on_ok then UIManager:nextTick(on_ok) end
+    end)
+end
+
+local function clientFor(settings, url)
+    return KomgaClient.new{
+        base_url = url,
+        allow_insecure_tls = settings:get("allow_insecure_tls", false),
+        ca_bundle_path = settings:get("ca_bundle_path", ""),
+        cf_access_client_id = settings:get("cf_access_client_id", ""),
+        cf_access_client_secret = settings:get("cf_access_client_secret", ""),
+    }
+end
+
+-- Create an API key with user and password. The password only lives in this call.
+local function showLogin(plugin, on_done)
+    local s = plugin.settings
+    local url = displayUrl(s:get("server_url", ""))
+    if url == "" then
+        Feedback.info(_("Enter the server address first."))
+        return
+    end
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("Log in to Komga"),
+        fields = {
+            { text = "", hint = _("Email") },
+            { text = "", hint = _("Password (it is not saved)"), text_type = "password" },
+        },
+        buttons = {{
+            { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
+            {
+                text = _("Log in"),
+                is_enter_default = true,
+                callback = function()
+                    local fields = dialog:getFields()
+                    local user, password = trim(fields[1]), fields[2] or ""
+                    if user == "" or password == "" then
+                        Feedback.info(_("Enter the email and the password."))
+                        return
+                    end
+                    UIManager:close(dialog)
+                    Feedback.load(plugin, _("Logging in…"), function()
+                        return clientFor(s, url):generateApiKey(user, password, "PReader")
+                    end, function(key)
                         s:set("api_key", key)
                         s:save()
                         plugin:rebuildClient()
-                        if touchmenu_instance then touchmenu_instance:updateItems() end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
-
-    local function promptCfAccessClientId(touchmenu_instance)
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Cloudflare Access Client ID"),
-            description = _("Optional CF-Access-Client-Id header for Zero Trust tunnels (masked)."),
-            input = s:get("cf_access_client_id", ""),
-            text_type = "password",
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local val = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dlg)
-                        s:set("cf_access_client_id", val)
-                        s:save()
-                        plugin:rebuildClient()
-                        if touchmenu_instance then touchmenu_instance:updateItems() end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
-
-    local function promptCfAccessClientSecret(touchmenu_instance)
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Cloudflare Access Client Secret"),
-            description = _("Optional CF-Access-Client-Secret header for Zero Trust tunnels (masked, redacted from logs)."),
-            input = s:get("cf_access_client_secret", ""),
-            text_type = "password",
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Save"),
-                    is_enter_default = true,
-                    callback = function()
-                        local val = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dlg)
-                        s:set("cf_access_client_secret", val)
-                        s:save()
-                        plugin:rebuildClient()
-                        if touchmenu_instance then touchmenu_instance:updateItems() end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
-
-    local function promptSaveProfile(touchmenu_instance)
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Save Server Profile"),
-            description = _("Save current URL, API key, TLS, and Cloudflare Access headers (e.g. 'Home LAN' or 'Remote HTTPS')."),
-            input = s:getActiveProfileName() ~= "" and s:getActiveProfileName() or "Home LAN",
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Save Profile"),
-                    is_enter_default = true,
-                    callback = function()
-                        local name = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dlg)
-                        if name == "" then
-                            UIManager:show(InfoMessage:new{ text = _("Profile name cannot be empty."), timeout = 2 })
-                            return
-                        end
-                        local ok, err = s:saveProfile(name)
-                        if ok then
-                            s:save()
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Saved server profile '%1'."), name),
-                                timeout = 2,
-                            })
-                            if touchmenu_instance then touchmenu_instance:updateItems() end
-                        else
-                            UIManager:show(InfoMessage:new{ text = tostring(err), timeout = 3 })
-                        end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
-
-    local function buildProfilesSubMenu()
-        local items = {}
-        local profiles = s:getProfiles()
-        local active = s:getActiveProfileName()
-
-        for __, prof in ipairs(profiles) do
-            local p = prof
-            items[#items + 1] = {
-                text = T(_("%1 (%2)"), p.name, p.server_url),
-                checked_func = function() return s:getActiveProfileName() == p.name end,
-                keep_menu_open = true,
-                callback = function(tm)
-                    local ok = s:switchProfile(p.name)
-                    if ok then
-                        s:save()
-                        plugin:rebuildClient()
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Switched Komga server to '%1'."), p.name),
-                            timeout = 2,
-                        })
-                        if tm then tm:updateItems() end
-                    end
+                        Feedback.info(_("Done. The password was not saved."))
+                        if on_done then UIManager:nextTick(on_done) end
+                    end)
                 end,
-            }
-        end
-
-        if #profiles == 0 then
-            items[#items + 1] = {
-                text = _("(No saved profiles yet)"),
-                enabled = false,
-            }
-        else
-            items[#items].separator = true
-        end
-
-        items[#items + 1] = {
-            text = _("Save Current Server as Profile…"),
-            keep_menu_open = true,
-            callback = promptSaveProfile,
-        }
-
-        if #profiles > 0 then
-            local del_items = {}
-            for __, prof in ipairs(profiles) do
-                local p = prof
-                del_items[#del_items + 1] = {
-                    text = T(_("Delete '%1'"), p.name),
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        UIManager:show(ConfirmBox:new{
-                            text = T(_("Delete saved server profile '%1'?"), p.name),
-                            ok_text = _("Delete"),
-                            ok_callback = function()
-                                s:deleteProfile(p.name)
-                                s:save()
-                                if tm then tm:updateItems() end
-                            end,
-                        })
-                    end,
-                }
-            end
-            items[#items + 1] = {
-                text = _("Delete Saved Profile"),
-                sub_item_table = del_items,
-            }
-        end
-
-        local _unused_active = active
-        return items
-    end
-
-    local function promptBasicAuthKeyGen(touchmenu_instance)
-        local url = s:get("server_url", "")
-        if url == "" or url == "https://" or url == "http://" then
-            UIManager:show(InfoMessage:new{ text = _("Set the Komga Server URL first."), timeout = 3 })
-            return
-        end
-        local dlg
-        dlg = MultiInputDialog:new{
-            title = _("Generate API Key via Login"),
-            fields = {
-                {
-                    text = "",
-                    hint = _("Email / Username"),
-                },
-                {
-                    text = "",
-                    hint = _("Password (never saved)"),
-                    text_type = "password",
-                },
             },
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
-                {
-                    text = _("Generate Key"),
-                    is_enter_default = true,
-                    callback = function()
-                        local fields = dlg:getFields()
-                        local user = (fields[1] or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        local pass = fields[2] or ""
-                        UIManager:close(dlg)
-                        if user == "" or pass == "" then
-                            UIManager:show(InfoMessage:new{ text = _("Username and password are required."), timeout = 3 })
-                            return
-                        end
-                        plugin:runOnline(function()
-                            Trapper:wrap(function()
-                                Trapper:info(_("Authenticating and generating API key…"))
-                                local tmp_client = KomgaClient.new{
-                                    base_url = url,
-                                    allow_insecure_tls = s:get("allow_insecure_tls", false),
-                                    ca_bundle_path = s:get("ca_bundle_path", ""),
-                                    cf_access_client_id = s:get("cf_access_client_id", ""),
-                                    cf_access_client_secret = s:get("cf_access_client_secret", ""),
-                                }
-                                local key, err = tmp_client:generateApiKey(user, pass, "PReader Komga Extension")
-                                -- Explicitly drop local password reference
-                                pass = nil
-                                Trapper:clear()
-                                if not key then
-                                    UIManager:show(InfoMessage:new{
-                                        text = T(_("Failed to generate API key: %1"), tostring(err)),
-                                        timeout = 4,
-                                    })
-                                    return
-                                end
-                                s:set("api_key", key)
-                                s:save()
-                                plugin:rebuildClient()
-                                if touchmenu_instance then touchmenu_instance:updateItems() end
-                                UIManager:show(InfoMessage:new{
-                                    text = _("API key generated and saved! Your password was not stored."),
-                                    timeout = 3,
-                                })
-                            end)
-                        end)
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
 
-    local function testConnection()
-        if not plugin.client then
-            UIManager:show(InfoMessage:new{ text = _("Configure Server URL and API Key first."), timeout = 3 })
-            return
+-- Address + key in one dialog: all that is needed to start.
+function SettingsMenu.showServerSetup(plugin, on_done)
+    local s = plugin.settings
+    local dialog
+    -- Returns false when the address is missing. The key may be empty (login creates it).
+    local function store()
+        local fields = dialog:getFields()
+        local url = KomgaParse.normalizeBase(trim(fields[1]))
+        if displayUrl(url) == "" then
+            Feedback.info(_("Enter the server address first."))
+            return false
         end
-        plugin:runOnline(function()
-            Trapper:wrap(function()
-                Trapper:info(_("Testing Komga connection…"))
-                local ok, res = plugin.client:ping()
-                Trapper:clear()
-                if ok then
-                    local email = type(res) == "table" and (res.email or res.id) or "OK"
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Connected to Komga as %1!"), tostring(email)),
-                        timeout = 3,
-                    })
-                else
-                    UIManager:show(InfoMessage:new{
-                        text = T(_("Connection failed: %1"), tostring(res)),
-                        timeout = 4,
-                    })
-                end
-            end)
-        end)
+        s:set("server_url", url)
+        s:set("api_key", trim(fields[2]))
+        s:save()
+        plugin:rebuildClient()
+        UIManager:close(dialog)
+        return true
     end
 
-    local function chooseDownloadDir(touchmenu_instance)
-        local start_path = s:getEffectiveDownloadDir() or "/"
-        local chooser = PathChooser:new{
-            select_file = false,
-            path = start_path,
-            onConfirm = function(dir_path)
-                s:set("download_dir", dir_path)
-                s:save()
-                if touchmenu_instance then touchmenu_instance:updateItems() end
-            end,
-        }
-        UIManager:show(chooser)
-    end
-
-    local function promptFilenameTemplate(touchmenu_instance)
-        local dlg
-        local flat = (not s:get("download_to_series_subfolder", true)) and (not s:get("download_to_library_subfolder", false))
-        dlg = InputDialog:new{
-            title = _("Filename Template"),
-            description = _("Placeholders: {series}, {title}, {number} (must include {number})."),
-            input = s:get("filename_template", "{number}"),
-            buttons = {{
-                { text = _("Cancel"), callback = function() UIManager:close(dlg) end },
+    dialog = MultiInputDialog:new{
+        title = _("Komga server"),
+        fields = {
+            {
+                description = _("Address (http:// for a home server without certificate)"),
+                text = displayUrl(s:get("server_url", "")),
+                hint = "http://192.168.1.10:25600",
+            },
+            {
+                description = _("API key (Komga: My account, API keys)"),
+                text = s:get("api_key", ""),
+                hint = _("API key"),
+                text_type = "password",
+            },
+        },
+        buttons = {
+            {
+                { text = _("Use email and password…"), callback = function()
+                    if store() then showLogin(plugin, on_done) end
+                end },
+            },
+            {
+                { text = _("Cancel"), id = "close", callback = function() UIManager:close(dialog) end },
                 {
-                    text = _("Save"),
+                    text = _("Save and check"),
                     is_enter_default = true,
                     callback = function()
-                        local tpl = dlg:getInputText() or ""
-                        local valid, kind, detail = NameTemplate.validate(tpl, { flat = flat })
-                        if not valid then
-                            local msg = kind == "unknown" and T(_("Unknown placeholder: {%1}"), tostring(detail))
-                                or kind == "missing_number" and _("Template must contain {number}.")
-                                or kind == "missing_series" and _("Flat downloads must contain {series}.")
-                                or _("Invalid template.")
-                            UIManager:show(InfoMessage:new{ text = msg, timeout = 3 })
-                            return
-                        end
-                        UIManager:close(dlg)
-                        s:set("filename_template", tpl)
-                        s:save()
-                        if touchmenu_instance then touchmenu_instance:updateItems() end
-                    end,
-                },
-            }},
-        }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
-    end
-
-    local function spinSetting(title, key, min_v, max_v, step, touchmenu_instance)
-        local spin = SpinWidget:new{
-            title_text = title,
-            value = s:get(key, min_v),
-            value_min = min_v,
-            value_max = max_v,
-            value_step = step or 1,
-            ok_text = _("Save"),
-            callback = function(w)
-                s:set(key, w.value)
-                s:save()
-                if touchmenu_instance then touchmenu_instance:updateItems() end
-            end,
-        }
-        UIManager:show(spin)
-    end
-
-    return {
-        {
-            text = _("Browse Komga Manga"),
-            callback = function()
-                plugin:showBrowser()
-            end,
-        },
-        {
-            text_func = function()
-                local n = #plugin.cache:getSubscribedSeriesIds()
-                return T(_("★ Sync Subscriptions (%1 series)"), n)
-            end,
-            callback = function()
-                plugin:syncSubscriptions()
-            end,
-        },
-        {
-            text = _("Downloaded / Offline Library"),
-            callback = function()
-                plugin:showOfflineLibrary()
-            end,
-        },
-        {
-            text_func = function()
-                local st = plugin.queue:getStats()
-                return T(_("Download Queue (%1 active)"), st.active)
-            end,
-            callback = function()
-                plugin:showQueueDialog()
-            end,
-            separator = true,
-        },
-        {
-            text = _("Server & Security"),
-            sub_item_table = {
-                {
-                    text_func = function()
-                        local active = s:getActiveProfileName()
-                        return T(_("Server Profiles (%1)"), active ~= "" and active or _("Custom"))
-                    end,
-                    sub_item_table_func = buildProfilesSubMenu,
-                    separator = true,
-                },
-                {
-                    text_func = function()
-                        return T(_("Server URL: %1"), s:get("server_url", "https://"))
-                    end,
-                    keep_menu_open = true,
-                    callback = promptServerUrl,
-                },
-                {
-                    text_func = function()
-                        return T(_("API Key: %1"), maskKey(s:get("api_key", "")))
-                    end,
-                    keep_menu_open = true,
-                    callback = promptApiKey,
-                },
-                {
-                    text = _("Login & Auto-Generate API Key…"),
-                    keep_menu_open = true,
-                    callback = promptBasicAuthKeyGen,
-                },
-                {
-                    text = _("Test Connection"),
-                    keep_menu_open = true,
-                    callback = testConnection,
-                    separator = true,
-                },
-                {
-                    text_func = function()
-                        return T(_("CF-Access-Client-Id: %1"), maskKey(s:get("cf_access_client_id", "")))
-                    end,
-                    keep_menu_open = true,
-                    callback = promptCfAccessClientId,
-                },
-                {
-                    text_func = function()
-                        return T(_("CF-Access-Client-Secret: %1"), maskKey(s:get("cf_access_client_secret", "")))
-                    end,
-                    keep_menu_open = true,
-                    callback = promptCfAccessClientSecret,
-                    separator = true,
-                },
-                {
-                    text = _("Allow self-signed / insecure TLS (LAN only)"),
-                    checked_func = function() return s:get("allow_insecure_tls", false) end,
-                    keep_menu_open = true,
-                    callback = function(touchmenu_instance)
-                        local cur = s:get("allow_insecure_tls", false)
-                        if not cur then
-                            UIManager:show(ConfirmBox:new{
-                                text = _("Disabling TLS certificate verification makes HTTPS vulnerable to MITM attacks. Enable only for trusted self-signed LAN servers?"),
-                                ok_text = _("Enable Insecure TLS"),
-                                ok_callback = function()
-                                    s:set("allow_insecure_tls", true)
-                                    s:save()
-                                    plugin:rebuildClient()
-                                    if touchmenu_instance then touchmenu_instance:updateItems() end
-                                end,
-                            })
+                        if not store() then return end
+                        if plugin.client then
+                            testConnection(plugin, on_done)
                         else
-                            s:set("allow_insecure_tls", false)
-                            s:save()
-                            plugin:rebuildClient()
-                            if touchmenu_instance then touchmenu_instance:updateItems() end
+                            Feedback.info(_("The API key is missing."))
                         end
-                    end,
-                },
-            },
-        },
-        {
-            text = _("Downloads & Naming"),
-            sub_item_table = {
-                {
-                    text_func = function()
-                        return T(_("Download Folder: %1"), s:getEffectiveDownloadDir() or _("(home dir)"))
-                    end,
-                    keep_menu_open = true,
-                    callback = chooseDownloadDir,
-                },
-                {
-                    text = _("Group by Series Subfolder"),
-                    checked_func = function() return s:get("download_to_series_subfolder", true) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("download_to_series_subfolder", not s:get("download_to_series_subfolder", true))
-                        s:save()
-                    end,
-                },
-                {
-                    text = _("Group by Library Subfolder"),
-                    checked_func = function() return s:get("download_to_library_subfolder", false) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("download_to_library_subfolder", not s:get("download_to_library_subfolder", false))
-                        s:save()
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Filename Template: %1"), s:get("filename_template", "{number}"))
-                    end,
-                    keep_menu_open = true,
-                    callback = promptFilenameTemplate,
-                },
-                {
-                    text_func = function()
-                        return T(_("Default Next-N Chapters: %1"), s:get("default_next_n", 10))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm) spinSetting(_("Default Next-N Chapters"), "default_next_n", 1, 100, 1, tm) end,
-                },
-                {
-                    text_func = function()
-                        local mb = s:get("min_free_space_mb", 100)
-                        return mb > 0 and T(_("Low-Storage Guardrail: %1 MB min free"), mb)
-                            or _("Low-Storage Guardrail: Off")
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm) spinSetting(_("Minimum Free Space (MB, 0 = off)"), "min_free_space_mb", 0, 4096, 50, tm) end,
-                },
-                {
-                    text = _("Auto-Disable Wi-Fi After Batch Download"),
-                    checked_func = function() return s:get("auto_disable_wifi_after_batch", false) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("auto_disable_wifi_after_batch", not s:get("auto_disable_wifi_after_batch", false))
-                        s:save()
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Convert AVIF/HEIF/JXL Pages: %1"), s:get("convert_unsupported_images", "jpeg"))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local order = { jpeg = "png", png = "off", off = "jpeg" }
-                        local cur = s:get("convert_unsupported_images", "jpeg")
-                        s:set("convert_unsupported_images", order[cur] or "jpeg")
-                        s:save()
-                        if tm then tm:updateItems() end
-                    end,
-                },
-            },
-        },
-        {
-            text = _("Reading & Sync"),
-            sub_item_table = {
-                {
-                    text = _("Two-Way Komga Progress Sync"),
-                    checked_func = function() return s:get("use_komga_sync", true) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("use_komga_sync", not s:get("use_komga_sync", true))
-                        s:save()
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Pull Progress Mode: %1"), s:get("sync_pull_strategy", "prompt"))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local next_mode = { prompt = "silent", silent = "off", off = "prompt" }
-                        s:set("sync_pull_strategy", next_mode[s:get("sync_pull_strategy", "prompt")] or "prompt")
-                        s:save()
-                        if tm then tm:updateItems() end
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Flush Offline Progress Queue (%1 pending)"), plugin.cache:dirtyProgressCount())
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        plugin:runOnline(function()
-                            local res = plugin.sync_engine:flushDirtyQueue()
-                            UIManager:show(InfoMessage:new{
-                                text = T(_("Synced %1 chapter(s), %2 failed, %3 remaining."), res.flushed, res.failed, res.remaining),
-                                timeout = 3,
-                            })
-                            if tm then tm:updateItems() end
-                        end)
-                    end,
-                },
-                {
-                    text = _("Auto-Manga Mode (RTL for RIGHT_TO_LEFT)"),
-                    checked_func = function() return s:get("auto_manga_mode", true) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("auto_manga_mode", not s:get("auto_manga_mode", true))
-                        s:save()
-                    end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Auto-Prefetch Next Chapters: %1"), s:get("auto_prefetch_next", 2))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm) spinSetting(_("Auto-Prefetch Next N Chapters"), "auto_prefetch_next", 0, 10, 1, tm) end,
-                },
-                {
-                    text_func = function()
-                        local k = s:get("keep_recent_chapters", 0)
-                        return k > 0 and T(_("Keep Recent Chapters: %1 (cleans older finished)"), k)
-                            or _("Keep Recent Chapters: Off (keep all)")
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm) spinSetting(_("Keep Recent Chapters (0 = off)"), "keep_recent_chapters", 0, 50, 1, tm) end,
-                },
-                {
-                    text = _("Auto-Open Next Chapter Without Prompt"),
-                    checked_func = function() return s:get("skip_end_of_book_prompt", false) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("skip_end_of_book_prompt", not s:get("skip_end_of_book_prompt", false))
-                        s:save()
-                    end,
-                },
-            },
-        },
-        {
-            text = _("Display & Cache"),
-            sub_item_table = {
-                {
-                    text_func = function()
-                        return T(_("View Mode: %1"), s:get("view_mode", "grid") == "grid" and _("Grid (3x3 Covers)") or _("List"))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local next_v = s:get("view_mode", "grid") == "grid" and "list" or "grid"
-                        s:set("view_mode", next_v)
-                        s:save()
-                        if tm then tm:updateItems() end
-                    end,
-                },
-                {
-                    text = _("Cache Color Covers"),
-                    checked_func = function() return s:get("cache_covers", true) end,
-                    keep_menu_open = true,
-                    callback = function()
-                        s:set("cache_covers", not s:get("cache_covers", true))
-                        s:save()
-                    end,
-                },
-                {
-                    text_func = function()
-                        local st = plugin.cover_cache:getStats()
-                        return T(_("Cover Cache: %1 files (%2)"), st.count, formatBytes(st.total_bytes))
-                    end,
-                    enabled = false,
-                },
-                {
-                    text = _("Clear Cover Cache (Delete Files)"),
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local deleted = plugin.cover_cache:clear()
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Deleted %1 cached cover file(s)."), deleted),
-                            timeout = 2,
-                        })
-                        if tm then tm:updateItems() end
-                    end,
-                    separator = true,
-                },
-                {
-                    text_func = function()
-                        return T(_("Stream Prefetch Pages: %1"), s:get("stream_prefetch_pages", 2))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm) spinSetting(_("Stream Prefetch Pages (0-5)"), "stream_prefetch_pages", 0, 5, 1, tm) end,
-                },
-                {
-                    text_func = function()
-                        return T(_("Stream Image Conversion: %1"), s:get("stream_convert_format", "jpeg"))
-                    end,
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local order = { jpeg = "png", png = "off", off = "jpeg" }
-                        local cur = s:get("stream_convert_format", "jpeg")
-                        s:set("stream_convert_format", order[cur] or "jpeg")
-                        s:save()
-                        if tm then tm:updateItems() end
-                    end,
-                },
-                {
-                    text_func = function()
-                        local st = plugin.page_streamer and plugin.page_streamer:getStats() or { count = 0, total_bytes = 0 }
-                        return T(_("Stream Cache: %1 pages (%2)"), st.count, formatBytes(st.total_bytes))
-                    end,
-                    enabled = false,
-                },
-                {
-                    text = _("Clear Stream Cache (Delete Pages)"),
-                    keep_menu_open = true,
-                    callback = function(tm)
-                        local deleted = plugin.page_streamer and plugin.page_streamer:clear() or 0
-                        UIManager:show(InfoMessage:new{
-                            text = T(_("Deleted %1 streamed page(s)."), deleted),
-                            timeout = 2,
-                        })
-                        if tm then tm:updateItems() end
-                    end,
-                },
-                {
-                    text = _("Clear Metadata Cache (Keep Downloaded Books)"),
-                    keep_menu_open = true,
-                    callback = function()
-                        plugin.cache:clearMetadata()
-                        UIManager:show(InfoMessage:new{ text = _("Metadata cache cleared."), timeout = 2 })
+                        if on_done then on_done() end
                     end,
                 },
             },
         },
     }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function SettingsMenu.buildMenuTable(plugin)
+    local s = plugin.settings
+
+    local function changed(tm)
+        s:save()
+        if tm and tm.updateItems then tm:updateItems() end
+    end
+
+    local function toggle(text, key, default)
+        return {
+            text = text,
+            checked_func = function() return s:get(key, default) == true end,
+            keep_menu_open = true,
+            callback = function(tm)
+                s:set(key, not s:get(key, default))
+                changed(tm)
+            end,
+        }
+    end
+
+    local function cycle(label, key, default, choices)
+        return {
+            text_func = function() return label(choiceLabel(choices, s:get(key, default))) end,
+            keep_menu_open = true,
+            callback = function(tm)
+                s:set(key, nextChoice(choices, s:get(key, default)))
+                changed(tm)
+            end,
+        }
+    end
+
+    -- opts: { title, info, key, default, min, max, step, label(value) }
+    local function number(opts)
+        return {
+            separator = opts.separator,
+            text_func = function() return opts.label(s:get(opts.key, opts.default)) end,
+            keep_menu_open = true,
+            callback = function(tm)
+                UIManager:show(SpinWidget:new{
+                    title_text = opts.title,
+                    info_text = opts.info,
+                    value = s:get(opts.key, opts.default),
+                    value_min = opts.min,
+                    value_max = opts.max,
+                    value_step = opts.step or 1,
+                    ok_text = _("Save"),
+                    callback = function(spin)
+                        s:set(opts.key, spin.value)
+                        changed(tm)
+                    end,
+                })
+            end,
+        }
+    end
+
+    -- Masked text setting that belongs to the connection.
+    local function secret(label, title, description, key)
+        return {
+            text_func = function() return label(maskKey(s:get(key, ""))) end,
+            keep_menu_open = true,
+            callback = function(tm)
+                Feedback.prompt{
+                    title = title,
+                    description = description,
+                    input = s:get(key, ""),
+                    text_type = "password",
+                    on_ok = function(text)
+                        s:set(key, trim(text))
+                        plugin:rebuildClient()
+                        changed(tm)
+                    end,
+                }
+            end,
+        }
+    end
+
+    local function saveProfile(tm)
+        Feedback.prompt{
+            title = _("Save this server as…"),
+            description = _("Handy to switch between home and away."),
+            input = s:getActiveProfileName(),
+            hint = _("Home"),
+            on_ok = function(text)
+                local name = trim(text)
+                if name == "" then return false end
+                local ok, err = s:saveProfile(name)
+                if not ok then
+                    Feedback.error(err)
+                    return false
+                end
+                changed(tm)
+            end,
+        }
+    end
+
+    local function profileItems()
+        local items = {}
+        for __, profile in ipairs(s:getProfiles()) do
+            items[#items + 1] = {
+                text = profile.name .. " · " .. profile.server_url,
+                checked_func = function() return s:getActiveProfileName() == profile.name end,
+                keep_menu_open = true,
+                callback = function(tm)
+                    if s:switchProfile(profile.name) then
+                        plugin:rebuildClient()
+                        changed(tm)
+                    end
+                end,
+                hold_callback = function(tm)
+                    UIManager:show(ConfirmBox:new{
+                        text = L10n.f("Delete the saved server “%1”?", profile.name),
+                        ok_text = _("Delete"),
+                        cancel_text = _("Cancel"),
+                        ok_callback = function()
+                            s:deleteProfile(profile.name)
+                            changed(tm)
+                        end,
+                    })
+                end,
+            }
+        end
+        items[#items + 1] = {
+            text = _("Save the current server…"),
+            keep_menu_open = true,
+            callback = saveProfile,
+        }
+        if #items > 1 then
+            items[#items + 1] = { text = _("Long-press a server to delete it"), enabled = false }
+        end
+        return items
+    end
+
+    local function chooseFolder(tm)
+        UIManager:show(PathChooser:new{
+            select_file = false,
+            path = s:getEffectiveDownloadDir() or "/",
+            onConfirm = function(dir_path)
+                s:set("download_dir", dir_path)
+                changed(tm)
+            end,
+        })
+    end
+
+    local function editFilename(tm)
+        local flat = not s:get("download_to_series_subfolder", true) and not s:get("download_to_library_subfolder", false)
+        Feedback.prompt{
+            title = _("File name"),
+            description = _("You can use {series}, {title} and {number}. {number} is required."),
+            input = s:get("filename_template", "{number}"),
+            on_ok = function(text)
+                local valid, kind, detail = NameTemplate.validate(text, { flat = flat })
+                if not valid then
+                    Feedback.info(kind == "unknown" and L10n.f("“{%1}” is not a valid field.", tostring(detail))
+                        or kind == "missing_number" and _("The name must include {number}.")
+                        or kind == "missing_series" and _("Without folders per series, the name must include {series}.")
+                        or _("That name is not valid."))
+                    return false
+                end
+                s:set("filename_template", text)
+                changed(tm)
+            end,
+        }
+    end
+
+    local function toggleInsecureTls(tm)
+        local function set(on)
+            s:set("allow_insecure_tls", on)
+            plugin:rebuildClient()
+            changed(tm)
+        end
+        if s:get("allow_insecure_tls", false) then
+            set(false)
+            return
+        end
+        UIManager:show(ConfirmBox:new{
+            text = _("Without checking the certificate, someone on the network could pose as your server and get your key.\nUse it only with your own server at home."),
+            ok_text = _("Allow"),
+            cancel_text = _("Cancel"),
+            ok_callback = function() set(true) end,
+        })
+    end
+
+    return {
+        {
+            text = _("Server"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        local url = displayUrl(s:get("server_url", ""))
+                        return L10n.f("Address and key: %1", url ~= "" and url or _("not set"))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        SettingsMenu.showServerSetup(plugin, function() changed(tm) end)
+                    end,
+                },
+                {
+                    text = _("Log in with email and password…"),
+                    keep_menu_open = true,
+                    callback = function(tm) showLogin(plugin, function() changed(tm) end) end,
+                },
+                {
+                    text = _("Check the connection"),
+                    keep_menu_open = true,
+                    callback = function() testConnection(plugin) end,
+                },
+                {
+                    text_func = function()
+                        local active = s:getActiveProfileName()
+                        return active ~= "" and L10n.f("Saved servers: %1", active) or _("Saved servers")
+                    end,
+                    sub_item_table_func = profileItems,
+                    separator = true,
+                },
+                secret(function(v) return L10n.f("Cloudflare Access, Client ID: %1", v) end, "CF-Access-Client-Id",
+                    _("Only if your server is behind Cloudflare Access."), "cf_access_client_id"),
+                secret(function(v) return L10n.f("Cloudflare Access, Client Secret: %1", v) end, "CF-Access-Client-Secret",
+                    _("Only if your server is behind Cloudflare Access."), "cf_access_client_secret"),
+                {
+                    text = _("Allow a self-signed certificate"),
+                    checked_func = function() return s:get("allow_insecure_tls", false) end,
+                    check_callback_updates_menu = true,
+                    keep_menu_open = true,
+                    callback = toggleInsecureTls,
+                },
+            },
+        },
+        {
+            text = _("Downloads"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        return L10n.f("Folder: %1", s:getEffectiveDownloadDir() or _("not set"))
+                    end,
+                    keep_menu_open = true,
+                    callback = chooseFolder,
+                },
+                toggle(_("One folder per series"), "download_to_series_subfolder", true),
+                toggle(_("One folder per library"), "download_to_library_subfolder", false),
+                {
+                    text_func = function()
+                        return L10n.f("File name: %1", s:get("filename_template", "{number}"))
+                    end,
+                    keep_menu_open = true,
+                    callback = editFilename,
+                },
+                number{
+                    title = _("Chapters suggested by “Next unread ones”"),
+                    key = "default_next_n", default = 10, min = 1, max = 100,
+                    label = function(v) return L10n.f("“Next unread ones”: %1 chapters", v) end,
+                },
+                number{
+                    title = _("Free space to keep (MB)"),
+                    info = _("Downloads stop before going below it. 0 turns it off."),
+                    key = "min_free_space_mb", default = 100, min = 0, max = 4096, step = 50,
+                    label = function(v)
+                        return v > 0 and L10n.f("Always keep free: %1 MB", v) or _("Always keep free: off")
+                    end,
+                },
+                toggle(_("Turn Wi-Fi off after downloading"), "auto_disable_wifi_after_batch", false),
+                cycle(function(v) return L10n.f("Convert pages this device can't show: %1", v) end, "convert_unsupported_images", "jpeg", IMAGE_FORMATS),
+            },
+        },
+        {
+            text = _("Reading"),
+            sub_item_table = {
+                toggle(_("Sync progress with Komga"), "use_komga_sync", true),
+                cycle(function(v) return L10n.f("Jump to the page saved in Komga: %1", v) end, "sync_pull_strategy", "prompt", PULL_MODES),
+                {
+                    text_func = function()
+                        return L10n.f("Upload pending progress (%1)", plugin.cache:dirtyProgressCount())
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        plugin:uploadPendingProgress(function() changed(tm) end)
+                    end,
+                    separator = true,
+                },
+                toggle(_("Right to left for manga"), "auto_manga_mode", true),
+                toggle(_("Open the next chapter without asking"), "skip_end_of_book_prompt", false),
+                number{
+                    title = _("Chapters to download ahead"),
+                    info = _("When you open a chapter, the unread ones after it are downloaded. The screen may not respond meanwhile."),
+                    key = "auto_prefetch_next", default = 0, min = 0, max = 10,
+                    label = function(v)
+                        return v > 0 and L10n.f("Download ahead: %1 chapters", v) or _("Download ahead: off")
+                    end,
+                },
+                number{
+                    title = _("Chapters to keep per series"),
+                    info = _("Older chapters you have finished are deleted from the device. 0 keeps everything."),
+                    key = "keep_recent_chapters", default = 0, min = 0, max = 50,
+                    label = function(v)
+                        return v > 0 and L10n.f("Keep the last %1 chapters of each series", v)
+                            or _("Delete finished chapters: off")
+                    end,
+                },
+                number{
+                    title = _("Pages to load ahead when reading online"),
+                    key = "stream_prefetch_pages", default = 2, min = 0, max = 5,
+                    label = function(v) return L10n.f("Online reading, load ahead: %1 pages", v) end,
+                },
+                cycle(function(v) return L10n.f("Online reading, convert pages: %1", v) end, "stream_convert_format", "jpeg", IMAGE_FORMATS),
+            },
+        },
+        {
+            text = _("Screen and storage"),
+            sub_item_table = {
+                {
+                    text_func = function()
+                        return L10n.f("View: %1", s:get("view_mode", "grid") == "grid" and _("Covers") or _("List"))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        s:set("view_mode", s:get("view_mode", "grid") == "grid" and "list" or "grid")
+                        changed(tm)
+                    end,
+                },
+                number{
+                    title = _("Covers per row"),
+                    key = "grid_columns", default = 3, min = 2, max = 5,
+                    label = function(v) return L10n.f("Covers per row: %1", v) end,
+                },
+                number{
+                    title = _("Rows of covers per page"),
+                    key = "grid_rows", default = 2, min = 1, max = 4,
+                    label = function(v) return L10n.f("Rows of covers per page: %1", v) end,
+                    separator = true,
+                },
+                toggle(_("Download covers"), "cache_covers", true),
+                {
+                    text_func = function()
+                        local st = plugin.cover_cache:getStats()
+                        return L10n.f("Delete saved covers (%1)", Messages.size(st.total_bytes))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        plugin.cover_cache:clear()
+                        changed(tm)
+                    end,
+                },
+                {
+                    text_func = function()
+                        return L10n.f("Delete pages read online (%1)",
+                            Messages.size(plugin.page_streamer:getStats().total_bytes))
+                    end,
+                    keep_menu_open = true,
+                    callback = function(tm)
+                        plugin.page_streamer:clear()
+                        changed(tm)
+                    end,
+                },
+                {
+                    text = _("Delete saved lists (downloads are kept)"),
+                    keep_menu_open = true,
+                    callback = function()
+                        plugin.cache:clearMetadata()
+                        Feedback.info(_("Saved lists deleted."))
+                    end,
+                },
+            },
+        },
+    }
+end
+
+local function itemText(item)
+    if item.text_func then return item.text_func() end
+    return item.text
+end
+
+-- Full screen settings. The same tables KOReader's touch menu uses, one level at a time.
+function SettingsMenu.show(plugin, on_close)
+    local menu
+    local levels = { {
+        title = _("Komga settings"),
+        items = function() return SettingsMenu.buildMenuTable(plugin) end,
+        page = 1,
+    } }
+    local render
+
+    -- What item callbacks receive instead of a TouchMenu.
+    local handle = {
+        updateItems = function() render() end,
+        closeMenu = function() if menu then UIManager:close(menu) end end,
+    }
+
+    local function convert(items)
+        local out = {}
+        for i, item in ipairs(items) do
+            local has_children = item.sub_item_table or item.sub_item_table_func
+            local mandatory
+            if item.checked_func then
+                mandatory = item.checked_func() and _("On") or _("Off")
+            elseif has_children then
+                mandatory = "›"
+            end
+            out[i] = { text = itemText(item), mandatory = mandatory, dim = item.enabled == false, source = item }
+        end
+        return out
+    end
+
+    render = function()
+        if not menu then return end
+        local level = levels[#levels]
+        menu.page = level.page
+        menu:switchItemTable(level.title, convert(level.items()), -1)
+    end
+
+    local function enter(item)
+        levels[#levels].page = menu.page
+        levels[#levels + 1] = {
+            title = itemText(item),
+            items = item.sub_item_table_func or function() return item.sub_item_table end,
+            page = 1,
+        }
+        menu.paths = levels
+        render()
+    end
+
+    local function leave()
+        if #levels == 1 then
+            UIManager:close(menu)
+            return
+        end
+        table.remove(levels)
+        render()
+    end
+
+    menu = Menu:new{
+        title = levels[1].title,
+        item_table = convert(levels[1].items()),
+        is_borderless = true,
+        is_popout = false,
+        covers_fullscreen = true,
+        is_enable_shortcut = false,
+        items_per_page = 12,
+        width = Device.screen:getWidth(),
+        height = Device.screen:getHeight(),
+        onReturn = leave,
+        onClose = function() leave() return true end,
+        onMenuSelect = function(self_menu, entry)
+            local item = entry.source
+            if item.enabled == false then return true end
+            if item.sub_item_table or item.sub_item_table_func then
+                enter(item)
+                return true
+            end
+            levels[#levels].page = self_menu.page
+            if item.callback then item.callback(handle) end
+            return true
+        end,
+        onMenuHold = function(self_menu, entry)
+            local item = entry.source
+            levels[#levels].page = self_menu.page
+            if item.hold_callback then item.hold_callback(handle) end
+            return true
+        end,
+    }
+    local close_widget = menu.onCloseWidget
+    menu.onCloseWidget = function(self_menu)
+        if close_widget then close_widget(self_menu) end
+        menu = nil
+        if on_close then UIManager:nextTick(on_close) end
+    end
+    -- The footer arrow also leaves the first level, back to the hub.
+    menu.paths = levels
+    menu:switchItemTable(nil, nil, -1)
+    UIManager:show(menu)
+    return menu
 end
 
 return SettingsMenu

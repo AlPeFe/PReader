@@ -1,10 +1,10 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- PReader Komga Manga Extension — On-Demand Fullscreen Page Stream Reader
--- Streams manga pages directly from Komga without downloading the full CBZ:
---   - Bounded LRU disk page cache via PageStreamer (32 MB / 40 pages default)
---   - Non-blocking next-2/3 page prefetch
---   - RTL / LTR tap & swipe navigation + page jump + HUD menu
---   - Two-way Komga read-progress sync (PATCH /api/v1/books/{id}/read-progress) on page turn & close
+-- PReader Komga Manga Extension — Online Reader (page by page, without downloading the chapter)
+--   - The first page is loaded BEFORE the reader is shown; if it fails, a dialog offers what to do.
+--   - Bounded page cache on disk (PageStreamer) and next pages loaded ahead between taps.
+--   - Progress is sent only after a real page turn (a few seconds after the last one) and once when
+--     closing. Opening a chapter never changes anything on the server, and a chapter already read
+--     never goes back to "in progress".
 
 local Blitbuffer = require("ffi/blitbuffer")
 local ButtonDialog = require("ui/widget/buttondialog")
@@ -16,16 +16,20 @@ local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local ImageWidget = require("ui/widget/imagewidget")
-local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local SpinWidget = require("ui/widget/spinwidget")
 local TextWidget = require("ui/widget/textwidget")
 local Trapper = require("ui/trapper")
 local UIManager = require("ui/uimanager")
-local T = require("ffi/util").template
+local logger = require("logger")
 
 local L10n = require("common/l10n")
 local _ = L10n.t
+local Feedback = require("ui/feedback")
+local Messages = require("common/messages")
+
+-- Seconds without turning pages before the position is sent.
+local SYNC_DELAY = 3
 
 local StreamReader = InputContainer:extend{
     plugin = nil,
@@ -33,6 +37,8 @@ local StreamReader = InputContainer:extend{
     series = nil,
     all_books = nil,
     pages = nil,
+    first_page_path = nil, -- already loaded file of current_page
+    covers_fullscreen = true,
     current_page = 1,
     is_rtl = true,
     on_close = nil,
@@ -40,11 +46,12 @@ local StreamReader = InputContainer:extend{
 
 function StreamReader:init()
     self.dimen = Device.screen:getSize()
-    self.covers_fullscreen = true
     self.total_pages = type(self.pages) == "table" and #self.pages or 0
     self.current_page = math.max(1, math.min(self.total_pages, tonumber(self.current_page) or 1))
     self._closed = false
-    self._last_synced_page = 0
+    self._page_turned = false
+    self._unsent_page = nil
+    self._sync_task = nil
     self._page_turns_since_gc = 0
     self._prefetch_task = nil
 
@@ -76,7 +83,8 @@ function StreamReader:init()
         self.plugin.cache:flush()
     end
 
-    self:showPage(self.current_page, true)
+    self:_draw(self.first_page_path, true)
+    self:_schedulePrefetch()
 end
 
 function StreamReader:onNextPageKey()
@@ -96,19 +104,24 @@ end
 
 function StreamReader:closeReader()
     if self._closed then return end
-    self._closed = true
-    self:_cancelPrefetch()
-    self:_syncCurrentProgress(true)
-    UIManager:close(self)
+    UIManager:close(self) -- onCloseWidget does the clean-up
     if type(self.on_close) == "function" then
         pcall(self.on_close)
     end
 end
 
 function StreamReader:onCloseWidget()
+    if self._closed then return end
     self._closed = true
     self:_cancelPrefetch()
-    self:_syncCurrentProgress(true)
+    self:_flushProgress()
+    if self[1] and self[1].free then self[1]:free() end
+    UIManager:setDirty(nil, "full")
+end
+
+-- The device goes to sleep: send the position now, the timer would not fire.
+function StreamReader:onSuspend()
+    self:_flushProgress()
 end
 
 function StreamReader:_cancelPrefetch()
@@ -140,57 +153,69 @@ function StreamReader:_schedulePrefetch()
     UIManager:scheduleIn(0.15, self._prefetch_task)
 end
 
-function StreamReader:_syncCurrentProgress(force)
-    if not self.plugin or not self.plugin.page_streamer or not self.book then return end
-    if self.plugin.settings and not self.plugin.settings:get("use_komga_sync", true) then return end
-    if not force and self._last_synced_page == self.current_page then return end
-
-    local completed = (self.total_pages > 0 and self.current_page >= self.total_pages) or false
-    self._last_synced_page = self.current_page
-    pcall(self.plugin.page_streamer.syncProgress, self.plugin.page_streamer,
-        self.book.id, self.current_page, self.total_pages, { completed = completed })
+-- Called after a real page turn: wait until the reader settles on a page.
+function StreamReader:_scheduleSync()
+    self._page_turned = true
+    self._unsent_page = self.current_page
+    if self._sync_task then UIManager:unschedule(self._sync_task) end
+    self._sync_task = function()
+        self._sync_task = nil
+        self:_flushProgress()
+    end
+    UIManager:scheduleIn(SYNC_DELAY, self._sync_task)
 end
 
-function StreamReader:showPage(page_num, is_initial)
+-- Send the pending position, if there is one. Without page turns there is nothing to send.
+function StreamReader:_flushProgress()
+    if self._sync_task then
+        UIManager:unschedule(self._sync_task)
+        self._sync_task = nil
+    end
+    local page = self._unsent_page
+    if not page or not self._page_turned then return end
+    self._unsent_page = nil
+    if not self.plugin or not self.plugin.page_streamer or not self.book then return end
+    if self.plugin.settings and not self.plugin.settings:get("use_komga_sync", true) then return end
+
+    local completed = self.total_pages > 0 and page >= self.total_pages
+    if self.book.completed and not completed then return end
+    if completed then self.book.completed = true end
+    pcall(self.plugin.page_streamer.syncProgress, self.plugin.page_streamer,
+        self.book.id, page, self.total_pages, { completed = completed, quick = true })
+end
+
+-- Go to a page. On failure the current page stays on screen.
+function StreamReader:showPage(page_num)
     if self._closed or self.total_pages <= 0 then return end
     local target = math.max(1, math.min(self.total_pages, math.floor(tonumber(page_num) or 1)))
-    local streamer = self.plugin.page_streamer
-    local page_path, meta_or_err = streamer:getPagePath(self.book.id, target, { pages = self.pages })
-
+    local page_path, err = self.plugin.page_streamer:getPagePath(self.book.id, target, { pages = self.pages })
     if not page_path then
-        UIManager:show(InfoMessage:new{
-            text = T(_("Failed to stream page %1: %2"), target, tostring(meta_or_err)),
-            timeout = 3,
-        })
+        Feedback.error(err)
         return
     end
-
+    local turned = target ~= self.current_page
     self.current_page = target
+    self:_draw(page_path, false)
+    if turned then self:_scheduleSync() end
+    self:_schedulePrefetch()
+end
+
+function StreamReader:_draw(page_path, is_initial)
     local Screen = Device.screen
     local sw, sh = Screen:getWidth(), Screen:getHeight()
+    local previous = self[1]
 
-    local img = ImageWidget:new{
-        file = page_path,
-        width = sw,
-        height = sh,
-        scale_factor = 0,
-        autoscale = true,
-    }
-
-    local dir_tag = self.is_rtl and "RTL" or "LTR"
-    local pill_text = string.format(" %d/%d • %s ", self.current_page, self.total_pages, dir_tag)
     local pill = FrameContainer:new{
         bordersize = math.max(1, Screen:scaleBySize(1)),
         padding = Screen:scaleBySize(2),
         background = Blitbuffer.COLOR_WHITE,
         TextWidget:new{
-            text = pill_text,
-            face = Font:getFace("smallinfofont", 11),
+            text = string.format(" %d/%d ", self.current_page, self.total_pages),
+            face = Font:getFace("smallinfofont", 12),
             fgcolor = Blitbuffer.COLOR_BLACK,
             bold = true,
         },
     }
-
     local frame = FrameContainer:new{
         width = sw,
         height = sh,
@@ -200,29 +225,54 @@ function StreamReader:showPage(page_num, is_initial)
         background = Blitbuffer.COLOR_WHITE,
         CenterContainer:new{
             dimen = Geom:new{ w = sw, h = sh },
-            img,
+            ImageWidget:new{
+                file = page_path,
+                width = sw,
+                height = sh,
+                scale_factor = 0,
+                -- Full pages are several MB each: they must not push everything else out of the RAM cache.
+                file_do_cache = false,
+            },
         },
     }
-
-    local orig_paint = frame.paintTo
+    local paint_frame = frame.paintTo
     frame.paintTo = function(this, bb, x, y)
-        orig_paint(this, bb, x, y)
-        local psz = pill:getSize()
+        paint_frame(this, bb, x, y)
+        local size = pill:getSize()
         local margin = Screen:scaleBySize(6)
-        pill:paintTo(bb, x + sw - psz.w - margin, y + sh - psz.h - margin)
+        pill:paintTo(bb, x + sw - size.w - margin, y + sh - size.h - margin)
     end
 
     self[1] = frame
+    if previous and previous.free then previous:free() end
     self._page_turns_since_gc = self._page_turns_since_gc + 1
-    local refresh_mode = (is_initial or self._page_turns_since_gc >= 8) and "full" or "partial"
-    if self._page_turns_since_gc >= 8 then
-        self._page_turns_since_gc = 0
-    end
-    UIManager:setDirty(self, refresh_mode)
+    local full = is_initial or self._page_turns_since_gc >= 8
+    if full then self._page_turns_since_gc = 0 end
+    UIManager:setDirty(self, full and "full" or "partial")
+end
 
-    -- Sync progress on page turn (always on last page or every page)
-    self:_syncCurrentProgress(self.current_page >= self.total_pages)
-    self:_schedulePrefetch()
+function StreamReader:_openNext(next_book)
+    local plugin, opts = self.plugin, {
+        series = self.series,
+        all_books = self.all_books,
+        is_rtl = self.is_rtl,
+        on_close = self.on_close,
+        page = 1,
+    }
+    if next_book.inProgress then opts.page = nil end
+    self.on_close = nil -- the next chapter reports back when it is closed
+    self:closeReader()
+    local local_path = plugin.cache and plugin.cache:getLocalPath(next_book.id)
+    if local_path then
+        plugin:openBookFile(local_path)
+    else
+        plugin:openStreamReader(next_book, opts)
+    end
+end
+
+function StreamReader:_findNext()
+    local bridge = self.plugin.reader_bridge
+    return bridge and bridge:resolveNextBook(self.book.id, true) or nil
 end
 
 function StreamReader:nextPage()
@@ -230,34 +280,23 @@ function StreamReader:nextPage()
         self:showPage(self.current_page + 1)
         return
     end
-
-    -- Reached end of chapter: mark completed and offer next chapter stream!
-    self:_syncCurrentProgress(true)
-    local next_book = self.plugin.reader_bridge and self.plugin.reader_bridge:resolveNextBook(self.book.id, true)
-    if next_book then
-        UIManager:show(ConfirmBox:new{
-            text = T(_("Open next chapter: %1?"), next_book.title or ("#" .. tostring(next_book.number))),
-            ok_text = _("Next Chapter (Stream)"),
-            ok_callback = function()
-                local plugin = self.plugin
-                local series = self.series
-                local all_books = self.all_books
-                local on_close = self.on_close
-                self:closeReader()
-                StreamReader.open(plugin, next_book, {
-                    series = series,
-                    all_books = all_books,
-                    is_rtl = self.is_rtl,
-                    on_close = on_close,
-                })
-            end,
-        })
-    else
-        UIManager:show(InfoMessage:new{
-            text = _("No next chapter available."),
-            timeout = 2,
-        })
+    -- Past the last page: the chapter is finished.
+    if not self.book.completed then
+        self._page_turned = true
+        self._unsent_page = self.current_page
+        self:_flushProgress()
     end
+    local next_book = self:_findNext()
+    if not next_book then
+        Feedback.info(_("This is the last chapter."))
+        return
+    end
+    UIManager:show(ConfirmBox:new{
+        text = L10n.f("Chapter finished.\nContinue with “%1”?", Messages.chapterLabel(next_book)),
+        ok_text = _("Continue"),
+        cancel_text = _("Stay here"),
+        ok_callback = function() self:_openNext(next_book) end,
+    })
 end
 
 function StreamReader:prevPage()
@@ -297,157 +336,132 @@ function StreamReader:onStreamSwipe(_arg, ges)
 end
 
 function StreamReader:promptJumpPage()
-    local spin = SpinWidget:new{
-        title_text = _("Jump to Page"),
+    UIManager:show(SpinWidget:new{
+        title_text = _("Go to page"),
         value = self.current_page,
         value_min = 1,
         value_max = math.max(1, self.total_pages),
         value_step = 1,
-        ok_text = _("Jump"),
-        callback = function(w)
-            self:showPage(w.value)
-        end,
-    }
-    UIManager:show(spin)
+        value_hold_step = 10,
+        ok_text = _("Go"),
+        callback = function(spin) self:showPage(spin.value) end,
+    })
 end
 
 function StreamReader:showHudMenu()
-    local dlg
-    local title_str = string.format("%s — %s",
-        (self.book.title ~= "" and self.book.title) or ("#" .. tostring(self.book.number)),
-        T(_("Page %1 / %2"), self.current_page, self.total_pages))
-
-    local rows = {
-        {{
-            text = _("Jump to Page…"),
-            callback = function()
-                UIManager:close(dlg)
-                self:promptJumpPage()
-            end,
-        }},
-        {{
-            text = self.is_rtl and _("Switch to Left-to-Right") or _("Switch to Right-to-Left (Manga)"),
-            callback = function()
-                UIManager:close(dlg)
-                self.is_rtl = not self.is_rtl
-                self:showPage(self.current_page)
-            end,
-        }},
-        {{
-            text = _("Next Chapter (Stream)"),
-            callback = function()
-                UIManager:close(dlg)
-                local next_book = self.plugin.reader_bridge
-                    and self.plugin.reader_bridge:resolveNextBook(self.book.id, true)
-                if not next_book then
-                    UIManager:show(InfoMessage:new{ text = _("No next chapter available."), timeout = 2 })
-                    return
+    local title = Messages.chapterLabel(self.book) .. " · "
+        .. L10n.f("Page %1 of %2", self.current_page, self.total_pages)
+    Feedback.menu(title, {
+        {
+            { text = _("Go to page…"), callback = function() self:promptJumpPage() end },
+            { text = _("Next chapter"), callback = function()
+                local next_book = self:_findNext()
+                if next_book then
+                    self:_openNext(next_book)
+                else
+                    Feedback.info(_("This is the last chapter."))
                 end
-                local plugin = self.plugin
-                local series = self.series
-                local all_books = self.all_books
-                local is_rtl = self.is_rtl
-                local on_close = self.on_close
+            end },
+        },
+        {
+            {
+                text = self.is_rtl and _("Read left to right") or _("Read right to left"),
+                callback = function() self.is_rtl = not self.is_rtl end,
+            },
+            { text = _("Download chapter"), callback = function()
+                local plugin, book, all_books = self.plugin, self.book, self.all_books
                 self:closeReader()
-                StreamReader.open(plugin, next_book, {
-                    series = series,
-                    all_books = all_books,
-                    is_rtl = is_rtl,
-                    on_close = on_close,
-                })
-            end,
-        }},
-        {{
-            text = _("Download Full Chapter Locally"),
-            callback = function()
-                UIManager:close(dlg)
-                local plugin = self.plugin
-                local book = self.book
-                local all_books = self.all_books or { book }
-                self:closeReader()
-                local summary, err = plugin.queue:enqueueBooks({ book }, all_books)
-                if not summary then
-                    UIManager:show(InfoMessage:new{ text = T(_("Error: %1"), tostring(err)), timeout = 3 })
-                    return
-                end
-                plugin:startQueueRunner(nil, { open_book_id = book.id })
-            end,
-        }},
-        {{
-            text = _("Close Stream Reader"),
-            callback = function()
-                UIManager:close(dlg)
-                self:closeReader()
-            end,
-        }},
-        {{
-            text = _("Cancel"),
-            callback = function() UIManager:close(dlg) end,
-        }},
-    }
-
-    dlg = ButtonDialog:new{
-        title = title_str,
-        buttons = rows,
-    }
-    UIManager:show(dlg)
+                StreamReader.downloadInstead(plugin, book, all_books)
+            end },
+        },
+        { { text = _("Leave the chapter"), callback = function() self:closeReader() end } },
+    })
 end
 
--- Open a Komga book directly in fullscreen On-Demand StreamReader!
+function StreamReader.downloadInstead(plugin, book, all_books)
+    local summary, err = plugin.queue:enqueueBooks({ book }, all_books or { book })
+    if not summary then
+        Feedback.error(err)
+        return
+    end
+    plugin:startQueueRunner(nil, { open_book_id = book.id })
+end
+
+-- Nothing could be shown: say why and offer a way forward instead of leaving a dead screen.
+local function showOpenFailure(plugin, book, opts, reason)
+    local dialog
+    local function choose(callback)
+        return function()
+            UIManager:close(dialog)
+            if callback then callback() end
+        end
+    end
+    dialog = ButtonDialog:new{
+        title = L10n.f("“%1” could not be opened.", Messages.chapterLabel(book)) .. "\n" .. reason,
+        title_align = "center",
+        buttons = {{
+            { text = _("Retry"), callback = choose(function() plugin:openStreamReader(book, opts) end) },
+            { text = _("Download"), callback = choose(function()
+                StreamReader.downloadInstead(plugin, book, opts.all_books)
+            end) },
+            { text = _("Close"), callback = choose() },
+        }},
+    }
+    UIManager:show(dialog)
+end
+
+local function firstPageFor(book, opts, total)
+    local page = tonumber(opts.page)
+    if not page and book.inProgress and not book.completed then page = tonumber(book.page) end
+    if not page or page < 1 or page > total then return 1 end
+    return math.floor(page)
+end
+
+-- Open a Komga chapter online. opts: { series, all_books, page, is_rtl, on_close }
 function StreamReader.open(plugin, book, opts)
     opts = opts or {}
-    if not plugin or not plugin.client or not plugin.page_streamer then
-        UIManager:show(InfoMessage:new{ text = _("Komga server not configured."), timeout = 3 })
-        return
-    end
-    if type(book) ~= "table" or type(book.id) ~= "string" or book.id == "" then
-        return
-    end
+    if type(book) ~= "table" or type(book.id) ~= "string" or book.id == "" then return end
+    if Feedback.needsServer(plugin) or not plugin.page_streamer then return end
 
     Trapper:wrap(function()
-        Trapper:info(T(_("Streaming page %1/%2…"), 1, math.max(1, tonumber(book.pagesCount) or 1)))
-        local pages, err = plugin.page_streamer:loadBookPages(book.id)
-        Trapper:clear()
-        if not pages then
-            UIManager:show(InfoMessage:new{
-                text = T(_("Failed to load page list: %1"), tostring(err)),
-                timeout = 4,
-            })
-            return
-        end
-        if #pages == 0 then
-            UIManager:show(InfoMessage:new{
-                text = _("This book has no streamable image pages."),
-                timeout = 3,
-            })
-            return
+        Trapper:info(L10n.f("Opening “%1”…", Messages.chapterLabel(book)))
+        local streamer = plugin.page_streamer
+        local pages, err = streamer:loadBookPages(book.id)
+        local start_page, first_path
+        if pages and #pages > 0 then
+            start_page = firstPageFor(book, opts, #pages)
+            first_path, err = streamer:getPagePath(book.id, start_page, { pages = pages })
         end
 
-        local start_page = tonumber(opts.page)
-        if not start_page then
-            if book.inProgress and tonumber(book.page) and book.page > 0 and book.page <= #pages then
-                start_page = book.page
+        if not first_path then
+            local reason
+            if pages and #pages == 0 then
+                reason = _("This chapter can't be read online. Download it instead.")
             else
-                start_page = 1
+                logger.warn("Komga: online reading failed:", tostring(err))
+                reason = Messages.error(err)
             end
+            Trapper:clear()
+            showOpenFailure(plugin, book, opts, reason)
+            return
         end
 
         local is_rtl = opts.is_rtl
         if is_rtl == nil then
             is_rtl = plugin.reader_bridge and plugin.reader_bridge:shouldUseMangaMode(book.id) or false
         end
-
-        local reader = StreamReader:new{
+        UIManager:show(StreamReader:new{
             plugin = plugin,
             book = book,
             series = opts.series,
             all_books = opts.all_books,
             pages = pages,
             current_page = start_page,
+            first_page_path = first_path,
             is_rtl = is_rtl,
             on_close = opts.on_close,
-        }
-        UIManager:show(reader)
+        })
+        Trapper:clear()
     end)
 end
 

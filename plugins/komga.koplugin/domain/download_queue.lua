@@ -10,6 +10,7 @@
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
 local KomgaParse = require("api/komga_parse")
+local L10n = require("common/l10n")
 local PathUtil = require("common/pathutil")
 local DownloadPath = require("domain/download_path")
 local DownloadPlan = require("domain/download_plan")
@@ -84,10 +85,10 @@ end
 function DownloadQueue.formatSpeed(bytes_per_sec)
     local bps = tonumber(bytes_per_sec) or 0
     if bps <= 0 or bps ~= bps or bps == math.huge then
-        return "0.0 MB/s"
+        return L10n.num("0.0 MB/s")
     end
     if bps >= 1024 * 1024 * 0.1 then
-        return string.format("%.1f MB/s", bps / (1024 * 1024))
+        return L10n.num(string.format("%.1f MB/s", bps / (1024 * 1024)))
     elseif bps >= 1024 then
         return string.format("%.0f KB/s", bps / 1024)
     end
@@ -161,15 +162,15 @@ function DownloadQueue.formatProgressLine(info)
         metrics = DownloadQueue.computeTransferMetrics(info.bytes_done, info.bytes_total, info.elapsed_sec)
     end
 
-    local parts = { string.format("[%s] Ch %d/%d", series, cur, tot) }
+    local parts = { L10n.f("[%1] Ch %2/%3", series, cur, tot) }
     if metrics.pct ~= nil then
         parts[#parts + 1] = string.format("%d%%", metrics.pct)
     elseif (tonumber(info.bytes_done) or 0) > 0 then
-        parts[#parts + 1] = string.format("%.1f MB", (tonumber(info.bytes_done) or 0) / (1024 * 1024))
+        parts[#parts + 1] = L10n.num(string.format("%.1f MB", (tonumber(info.bytes_done) or 0) / (1024 * 1024)))
     end
     parts[#parts + 1] = metrics.speed_text
     if metrics.eta_text and metrics.eta_text ~= "--" then
-        parts[#parts + 1] = "ETA " .. metrics.eta_text
+        parts[#parts + 1] = L10n.f("ETA %1", metrics.eta_text)
     end
     return table.concat(parts, " — ")
 end
@@ -240,7 +241,10 @@ function DownloadQueue.checkAvailableSpace(dir, min_mb, opts)
         local free_b = queryFreeBytes(dir, opts.free_bytes_fn)
         return true, free_b and (free_b / (1024 * 1024)) or nil, nil
     end
-    if type(dir) ~= "string" or dir == "" or dir:find("%z") then
+    if dir == nil or dir == "" then
+        return false, nil, "download directory is not configured"
+    end
+    if type(dir) ~= "string" or dir:find("%z") then
         return false, nil, "invalid download directory for storage check"
     end
 
@@ -354,6 +358,7 @@ function DownloadQueue.new(opts)
                 if it.status == "running" then
                     it.status = "pending"
                 end
+                it._cancel_requested = nil
                 self.items[#self.items + 1] = it
                 self.by_book_id[it.book_id] = it
             end
@@ -502,7 +507,7 @@ function DownloadQueue:enqueueBooks(selected_books, all_books, opts)
                         series_id = b.seriesId or "",
                         series_title = b.seriesTitle or "",
                         library_id = b.libraryId or "",
-                        title = b.title or b.name or ("Chapter " .. tostring(b.number or "")),
+                        title = b.title or b.name or L10n.f("Chapter %1", tostring(b.number or "")),
                         number = tostring(b.number or ""),
                         sort = tonumber(b.sort) or 0,
                         extension = b.extension or ".cbz",
@@ -633,7 +638,11 @@ function DownloadQueue:enqueueMultipleSeries(series_list, mode, opts)
         errors = {},
         per_series = {},
     }
-    for _, series in ipairs(series_list or {}) do
+    for idx, series in ipairs(series_list or {}) do
+        if opts.on_series_plan and opts.on_series_plan(series, idx, #series_list) == false then
+            aggregate.cancelled = true
+            break
+        end
         local res, err = self:enqueueSeries(series, mode, opts)
         if res then
             aggregate.series_count = aggregate.series_count + 1
@@ -785,7 +794,11 @@ function DownloadQueue:syncAllSubscriptions(opts)
         end
 
         if opts.on_series_sync then
-            pcall(opts.on_series_sync, series, idx, #sub_ids)
+            local ok_cb, go = pcall(opts.on_series_sync, series, idx, #sub_ids)
+            if ok_cb and go == false then
+                result.cancelled = true
+                break
+            end
         end
 
         local res, err = self:enqueueSeries(series, mode, opts)
@@ -837,6 +850,7 @@ function DownloadQueue:resume()
         if it.status == "paused" then
             it.status = "pending"
         end
+        it._cancel_requested = nil
     end
     self:_persist()
 end
@@ -844,11 +858,25 @@ end
 function DownloadQueue:cancelItem(book_id)
     local it = self.by_book_id[book_id]
     if not it then return false end
-    it._cancel_requested = true
-    if it.status == "pending" or it.status == "paused" then
+    if it.status == "running" then
+        it._cancel_requested = true
+    elseif it.status == "pending" or it.status == "paused" then
         it.status = "cancelled"
         self:_persist()
     end
+    return true
+end
+
+-- Put a single failed/cancelled chapter back in line.
+function DownloadQueue:retryItem(book_id)
+    local it = self.by_book_id[book_id]
+    if not it or it.status == "running" then return false end
+    it.status = "pending"
+    it.error = nil
+    it._cancel_requested = nil
+    it.bytes_downloaded = 0
+    self.cancelled_all = false
+    self:_persist()
     return true
 end
 
@@ -856,8 +884,9 @@ function DownloadQueue:cancelAll()
     self.cancelled_all = true
     self.paused = false
     for _, it in ipairs(self.items) do
-        it._cancel_requested = true
-        if it.status == "pending" or it.status == "paused" then
+        if it.status == "running" then
+            it._cancel_requested = true
+        elseif it.status == "pending" or it.status == "paused" then
             it.status = "cancelled"
         end
     end
@@ -869,10 +898,10 @@ function DownloadQueue:retryFailed()
     self.cancelled_all = false
     self.paused = false
     for _, it in ipairs(self.items) do
+        it._cancel_requested = nil
         if it.status == "failed" or it.status == "cancelled" then
             it.status = "pending"
             it.error = nil
-            it._cancel_requested = nil
             it.bytes_downloaded = 0
             count = count + 1
         end
@@ -1041,6 +1070,12 @@ function DownloadQueue:runItem(item, callbacks)
             final_dest = converted_path
             item.dest = final_dest
             item.extension = ".cbz"
+            -- The converted file has its own size, not the one the server announced.
+            local converted_size = getFileSize(converted_path)
+            if converted_size then
+                item.bytes_downloaded = converted_size
+                item.bytes_total = converted_size
+            end
             did_convert = true
         end
     end
@@ -1148,30 +1183,29 @@ function DownloadQueue:runNext(callbacks)
     return self:runItem(item, callbacks)
 end
 
--- Drain all pending items in the queue (respecting pause/cancel).
--- Prevents standby during batch and optionally turns off Wi-Fi when the entire batch finishes cleanly!
-function DownloadQueue:runAll(callbacks)
+-- Batch lifecycle. `runAll` drains everything in one go (inside a Trapper coroutine); the quiet
+-- background runner calls `stepBatch` once per UI tick so the reader stays usable between chapters.
+-- Callbacks run while LuaSocket is inside a C pcall, so `on_progress` must NEVER yield.
+function DownloadQueue:beginBatch(callbacks)
+    if self.running then return nil end
     callbacks = callbacks or {}
-    if self.running then
-        return self:getStats()
-    end
-    self.running = true
     self.cancelled_all = false
     if self.paused then self:resume() end
 
-    if self.on_prevent_standby then pcall(self.on_prevent_standby) end
-
-    -- Prepare batch telemetry context for live MB/s & ETA calculations across all pending items
+    -- Batch telemetry for live MB/s & ETA across all pending items
     local pending_count = 0
     local known_total_bytes = 0
     for _, it in ipairs(self.items) do
         if it.status == "pending" then
+            it._cancel_requested = nil
             pending_count = pending_count + 1
             known_total_bytes = known_total_bytes + (tonumber(it.bytes_total) or 0)
         end
     end
 
-    local batch_ctx = {
+    local run_cbs = {}
+    for k, v in pairs(callbacks) do run_cbs[k] = v end
+    run_cbs._batch_ctx = {
         started_at = self:_now(),
         completed_bytes = 0,
         known_total_bytes = known_total_bytes,
@@ -1179,41 +1213,90 @@ function DownloadQueue:runAll(callbacks)
         total_items = math.max(1, pending_count),
     }
 
-    local run_cbs = {}
-    for k, v in pairs(callbacks) do run_cbs[k] = v end
-    run_cbs._batch_ctx = batch_ctx
+    self.running = true
+    if self.on_prevent_standby then pcall(self.on_prevent_standby) end
+    return { callbacks = callbacks, run_cbs = run_cbs, ctx = run_cbs._batch_ctx, processed = 0, outcome = {} }
+end
 
-    local processed = 0
-    while not self.paused and not self.cancelled_all do
-        local item = self:_findNextPending()
-        if not item then break end
-        batch_ctx.current_index = processed + 1
-        self:runItem(item, run_cbs)
-        batch_ctx.completed_bytes = batch_ctx.completed_bytes + (tonumber(item.bytes_downloaded) or 0)
-        processed = processed + 1
+-- Process one pending item (or exactly `book_id` when given).
+-- Returns false when there is nothing left to do (or paused/cancelled).
+function DownloadQueue:stepBatch(batch, book_id)
+    if self.paused or self.cancelled_all then return false end
+    local item
+    if book_id then
+        item = self.by_book_id[book_id]
+        if item and item.status ~= "pending" then item = nil end
+        batch.ctx.total_items = 1
+        batch.ctx.known_total_bytes = item and tonumber(item.bytes_total) or 0
+    else
+        item = self:_findNextPending()
     end
+    if not item then return false end
+    -- The free space shrinks with every chapter: stop before filling the device, keeping the rest queued.
+    local space_ok, __, space_err = self:checkStorageSpace()
+    if not space_ok then
+        batch.error = space_err
+        return false
+    end
+    batch.ctx.current_index = batch.processed + 1
+    -- Items enqueued while the batch was running still count towards "N of M"
+    batch.ctx.total_items = math.max(batch.ctx.total_items, batch.ctx.current_index)
 
+    local ok, err = pcall(self.runItem, self, item, batch.run_cbs)
+    if not ok then
+        -- An unexpected error only loses this chapter, never the whole queue.
+        if type(item.dest) == "string" then os.remove(item.dest .. ".part") end
+        item.status = "failed"
+        item.error = tostring(err)
+        self.active_book_id = nil
+        pcall(self._persist, self)
+    end
+    batch.ctx.completed_bytes = batch.ctx.completed_bytes + (tonumber(item.bytes_downloaded) or 0)
+    batch.processed = batch.processed + 1
+    batch.outcome[item.status] = (batch.outcome[item.status] or 0) + 1
+    return true
+end
+
+-- Always called, whatever happened before: releases `running`, standby and live metrics.
+function DownloadQueue:finishBatch(batch)
     self.running = false
     self.live_metrics = nil
+    self.active_book_id = nil
     if self.on_allow_standby then pcall(self.on_allow_standby) end
 
     local stats = self:getStats()
-    stats.processed = processed
-    stats.bytes_downloaded = batch_ctx.completed_bytes
-    stats.elapsed_sec = math.max(0, self:_now() - batch_ctx.started_at)
+    stats.processed = batch.processed
+    stats.outcome = batch.outcome -- results of this run only: { done = n, failed = n, … }
+    stats.bytes_downloaded = batch.ctx.completed_bytes
+    stats.elapsed_sec = math.max(0, self:_now() - batch.ctx.started_at)
+    stats.error = batch.error
 
     -- Auto-disable Wi-Fi after unattended batch finishes cleanly (if enabled)
     local auto_wifi_off = self.settings and self.settings:get("auto_disable_wifi_after_batch", false)
-    if auto_wifi_off and processed > 0 and stats.pending == 0 and not self.paused and not self.cancelled_all then
+    if auto_wifi_off and batch.processed > 0 and stats.pending == 0
+        and not batch.error and not self.paused and not self.cancelled_all then
         if type(self.on_wifi_disable) == "function" then
             pcall(self.on_wifi_disable, stats)
         end
     end
 
-    if callbacks.on_batch_done then
-        pcall(callbacks.on_batch_done, stats)
+    if batch.callbacks.on_batch_done then
+        pcall(batch.callbacks.on_batch_done, stats)
     end
     return stats
+end
+
+-- Drain all pending items in the queue (respecting pause/cancel), or only `book_id` when given.
+function DownloadQueue:runAll(callbacks, book_id)
+    local batch = self:beginBatch(callbacks)
+    if not batch then
+        return self:getStats()
+    end
+    local ok, err = pcall(function()
+        while self:stepBatch(batch, book_id) and not book_id do end
+    end)
+    if not ok then batch.error = tostring(err) end
+    return self:finishBatch(batch)
 end
 
 return DownloadQueue

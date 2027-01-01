@@ -1,18 +1,27 @@
-# PReader v3.0 — Kobo Clara Colour Manga Edition
+# PReader v3.1 — Kobo Clara Colour Manga Edition
 
 **PReader** is a fast, hardened, manga-first fork of [KOReader](https://github.com/koreader/koreader) engineered specifically for the **Kobo Clara Colour** (MediaTek MT8113T dual-core ARM, 512 MB RAM, 6" 1072×1448 Kaleido 3 E-Ink panel) with a built-in **Visual Cover Library**, supercharged **Komga** manga client (streaming + bulk downloads + Read Lists), **Webtoon** mode, and **native Spanish (`es`) UI**.
 
+## New in v3.1
+
+- **3×2 cover grid** in both the Visual Library and Komga: six large covers per page.
+- **SQLite3 library index** sized for 40,000+ files, updated incrementally by a background scan.
+- **Text search and filter** in every Library and Komga list, ignoring case and accents. A chip shows the active filter; tap it to clear.
+- **Cover-first Komga hub**: "Continue reading" card with its cover on top, everything else one tap away. Closing a chapter opened from Komga returns to the hub.
+- **One-page menus**: each main menu tab fits on a single page in the default setup.
+- **Downloading ahead is now opt-in** (Komga → Settings → Reading), because the screen does not respond while a chapter downloads.
+
 ## What makes PReader different on Kobo Clara Colour
 
-### 1. Visual Cover Library — *Biblioteca Visual* (`plugins/library.koplugin`, v3.0)
-Enabled by default and pinned at the top of the Main & Tools menus (`preader_library`) — engineered for **40,000+ local files** on 512 MB RAM:
+### 1. Visual Cover Library — *Biblioteca Visual* (`plugins/library.koplugin`, v3.1)
+Enabled by default and pinned at the top of the Main menu (`preader_library`) — engineered for **40,000+ local files** on 512 MB RAM:
 - **Multi-Folder Sources**: Add arbitrary folders (e.g. `/mnt/onboard/Libros`, `/mnt/onboard/Manga`, `/mnt/onboard/Komga`) tagged as `Auto` (CBZ/CBR/CB7/CBT → Manga; EPUB/PDF/MOBI/AZW3/FB2/DJVU → Books), `Books`, or `Manga`, plus optional `open_on_startup` / `start_with = "library"`.
 - **Smart Fuzzy Manga Series Grouper**: Collapses tens of thousands of inconsistently named chapters and volumes into single sorted **Series Cards**:
   - Optional lightweight `ComicInfo.xml` parsing (`<Series>`, `<Volume>`, `<Number>`, `<Title>`).
   - Normalizes scanlation brackets, language/edition/year tags, Mihon 6-hex chapter hashes, Syncthing conflict suffixes, macrons/diacritics, and Romaji/English folder-filename pairs while keeping distinct sequels separate.
   - Natural `(volume, chapter, extra)` sorting inside every Series Card (`Vol. 1`, `Vol. 2`, `Cap. 10`, `Cap. 10.5`, `Extra`) — grouping 40,000 files in ~1 second in LuaJIT.
-- **Incremental Sandboxed Index & Progress**: Keyed by `(path, mtime, size)` in `<settingsDir>/preader_library_index.lua` (sandboxed `loadfile(path, "t", {})` + `setfenv` + bytecode check; zero `dofile()`), reading `.sdr` progress strictly via `DocSettings`.
-- **Bounded LRU Cover Cache & Visual Browser**: 3×3 color cover grid & list views, filter tabs (**Todo / Libros / Manga / Leyendo / No leídos / Terminados**), instant search, sort (*Reciente / Título / Progreso / Añadido*), `SeriesView` with 1-tap **Continue Reading** hero, and Dispatcher actions `preader_open_library` & `preader_scan_library`.
+- **Incremental SQLite3 Index & Progress**: Keyed by `(path, mtime, size)` in `<settingsDir>/preader_library_index.sqlite3` (plain-text `.tsv` fallback where SQLite is missing; the old Lua index is imported once), reading `.sdr` progress strictly via `DocSettings`.
+- **Bounded LRU Cover Cache & Visual Browser**: 3×2 color cover grid & list views, filter tabs (**Todo / Libros / Manga / Leyendo**, plus *No leídos* and *Terminados* in the menu), text search, sort (*Reciente / Título / Progreso / Añadido*), `SeriesView` with 1-tap **Continue Reading** hero, and Dispatcher actions `preader_open_library` & `preader_scan_library`.
 
 ### 2. Hybrid Kaleido 3 Manga & Webtoon Engine (v3.0)
 - **Webtoon / Vertical Strip Mode (`preader_auto_webtoon`, `preader_toggle_webtoon_mode`)**:
@@ -29,20 +38,20 @@ Enabled by default and pinned at the top of the Main & Tools menus (`preader_lib
 - **Double-Page Spread Handling (`manga_spread_mode` & `preader_spread_indicator`)**: **Split in Portrait** (`"split"`, default, with `1/2 ◀` / `2/2 ▶` RTL or `1/2 ▶` / `2/2 ◀` LTR corner indicator) or **Auto-Rotate to Landscape** (`"rotate"`), plus Dispatcher action `preader_toggle_spread_mode`.
 - **Bidirectional Prefetch + Dual-Core Hint Burst & Slim Boot**: Pre-renders `page+1..page+2` AND keeps `page-1` cached inside a single MT8113T dual-core CPU burst (`CanvasContext:enableCPUCores(2)` → `(1)`) with `no_side_effects = true` on `ReaderZooming:getZoom()`, and disables 21 unused/dev plugins at first boot.
 
-### 3. Built-in Supercharged Komga Manga Extension (`plugins/komga.koplugin`, v3.0)
+### 3. Built-in Supercharged Komga Manga Extension (`plugins/komga.koplugin`, v3.1)
 Enabled by default — no external plugin hunting required:
 - **On-Demand Page Streaming (Read Without Downloading!)**:
-  - 1-tap **⚡ Stream Now (No Download)** directly from Series or Chapter action menus (`page_streamer.lua` + `stream_reader.lua`).
-  - Streams `/api/v1/books/{id}/pages/{n}` with automatic `?convert=jpeg|png` for AVIF/HEIF/JXL/WebP compatibility on Kobo, bounded LRU disk cache (`<cacheDir>/komga_stream/`, default 32 MB / 40 pages), 2–3 page prefetch, RTL/LTR navigation, 1-tap "Download Full Chapter Locally" fallback, and two-way Komga read-progress sync.
+  - 1-tap **Read online** (*Leer en línea*) directly from Series or Chapter action menus (`page_streamer.lua` + `stream_reader.lua`).
+  - Streams `/api/v1/books/{id}/pages/{n}` with automatic `?convert=jpeg|png` for AVIF/HEIF/JXL/WebP compatibility on Kobo, bounded LRU disk cache (`<cacheDir>/komga_stream/`, default 32 MB / 40 pages), 2–3 page prefetch, RTL/LTR navigation, 1-tap **Download** fallback, and two-way Komga read-progress sync.
 - **Full Komga Read Lists (*Listas de lectura*)**:
-  - Browse **📑 Read Lists** from the Komga Home Hub with cover thumbnails and preserved list order, or long-press any Read List to bulk-download **All** or **Unread** chapters with the storage guardrail.
+  - Browse **Read lists** from the Komga hub with cover thumbnails and preserved list order, or long-press any Read List to bulk-download **All** or **Unread** chapters with the storage guardrail.
 - **Series Subscriptions + 1-Tap Sync All**:
-  - Long-press any series to **★ Subscribe / Unsubscribe**, then tap **★ Sync Subscriptions** (or Dispatcher action `komga_sync_subscriptions`) to pull new unread chapters across every subscribed series, run optional finished-chapter cleanup, and auto-disable Wi-Fi on completion.
+  - Long-press any series to **Subscribe / Unsubscribe**, then tap **Sync subscriptions** (or Dispatcher action `komga_sync_subscriptions`) to pull new unread chapters across every subscribed series, run optional finished-chapter cleanup, and auto-disable Wi-Fi on completion.
 - **Smart Continue Reading Hero (Online & 100% Offline) & Progress Visuals**:
-  - Top Hub **Continue Reading** hero resumes local/offline chapters (auto-advancing to the next downloaded chapter) or falls back to Komga Keep Reading / On Deck when online; Grid & List views show dual-layer completion/download bars + `★` subscription badges.
-- **Multi-Server Profiles, Cloudflare Zero Trust, Live Speed/ETA & Storage Guardrail**:
+  - Top Hub **Continue Reading** hero resumes local/offline chapters (auto-advancing to the next downloaded chapter) or falls back to Komga Keep Reading / On Deck when online; grid and list views show reading progress and unread counts.
+- **Multi-Server Profiles, Cloudflare Zero Trust, Live Speed & Storage Guardrail**:
   - 1-tap switching between saved server profiles (`Home LAN` + `Remote HTTPS`) with masked `CF-Access-Client-Id` & `CF-Access-Client-Secret` headers.
-  - Real-time throughput & ETA (`[Series] Ch 14/87 — 68% — 4.1 MB/s — ETA 1m 40s`), low-storage pre-flight guardrail (`min_free_space_mb`, default `100 MB`), atomic `.part` + CBZ magic verification, exponential-backoff retry, and native Spanish UI.
+  - Four-line download popup with chapter, percentage and speed, low-storage pre-flight guardrail (`min_free_space_mb`, default `100 MB`), atomic `.part` + CBZ magic verification, exponential-backoff retry, and native Spanish UI.
 
 ### 4. Native Spanish (`es`) Interface Overlay (v3.0)
 - Zero-overhead `frontend/ui/preader_i18n.lua` hooked into `frontend/gettext.lua` translates all custom PReader, `ReaderManga`/Webtoon, `Komga`, and `Biblioteca Visual` strings whenever the device language is Spanish (`es`, `es_ES`, `es_MX`, …), while preserving upstream `.mo` translations for all other languages.
@@ -67,7 +76,7 @@ Check your Kobo Clara Colour firmware version (Settings → Device Information, 
    - `/mnt/onboard/.adds/preader/`
    - `/mnt/onboard/.adds/nm/preader`
 3. Safely eject your Kobo and tap **NickelMenu → PReader**.
-4. Open **Biblioteca Visual** to add your local Books/Manga folders, or **Tools → Komga Manga** to stream & bulk-download from Komga!
+4. Open **Biblioteca Visual** to add your local Books/Manga folders, or **Komga Manga** to stream & bulk-download from Komga!
 
 ### Option B: 1-Click Launch with KFMon
 1. Extract the ZIP into `/mnt/onboard/.adds/` — this installs `/mnt/onboard/.adds/kfmon/config/preader.ini` (`reboot_on_exit=false` returns cleanly to Nickel).

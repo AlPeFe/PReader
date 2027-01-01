@@ -450,10 +450,13 @@ test("preader_i18n translates core, ReaderManga/Webtoon, Komga, and Biblioteca V
     assert(PReaderI18n.translate("Exit PReader?", "es") == "¿Salir de PReader?")
     assert(PReaderI18n.translate("Restart PReader", "es_ES") == "Reiniciar PReader")
     assert(PReaderI18n.translate("Manga Mode (Clara Colour)", "es") == "Modo Manga (Clara Colour)")
-    assert(PReaderI18n.translate("Webtoon Mode (Vertical Scroll)", "es") == "Modo Webtoon (Scroll vertical)")
-    assert(PReaderI18n.translate("Webtoon Mode auto-enabled (Vertical Scroll).", "es") == "Modo Webtoon activado automáticamente (Scroll vertical).")
-    assert(PReaderI18n.translate("Smart Margin Auto-Crop (Fast FFI)", "es") == "Recorte inteligente de márgenes (FFI rápido)")
-    assert(PReaderI18n.translate("Manga Contrast LUT: %1", "es") == "Contraste tinta LUT Manga: %1")
+    assert(PReaderI18n.translate("Webtoon Mode (Vertical Scroll)", "es") == "Modo Webtoon (desplazamiento vertical)")
+    assert(PReaderI18n.translate("Webtoon Mode auto-enabled (Vertical Scroll).", "es") == "Modo Webtoon activado automáticamente (desplazamiento vertical).")
+    assert(PReaderI18n.translate("Smart Margin Auto-Crop (Fast FFI)", "es") == "Recorte automático de márgenes")
+    assert(PReaderI18n.translate("Manga Contrast LUT: %1", "es") == "Contraste de tinta: %1")
+    assert(PReaderI18n.translate("4× RAM B&W Cache Compaction", "es") == "Caché B&N compacta (4× menos RAM)")
+    assert(PReaderI18n.translate("Auto-rotate to Landscape", "es") == "Girar automáticamente")
+    assert(PReaderI18n.translate("Off", "es") == "Apagado", "must match upstream's es catalog, which has priority")
     assert(PReaderI18n.translate("Stream Now (No Download)", "es") == "Leer en streaming (Sin descargar)")
     assert(PReaderI18n.translate("Read Lists", "es") == "Listas de lectura")
     assert(PReaderI18n.translate("Visual Library", "es") == "Biblioteca Visual")
@@ -477,7 +480,7 @@ test("gettext.lua hooks preader_i18n fallback for es without breaking upstream .
     local ok_es = GetText.changeLang("es_ES")
     assert(ok_es == true, "changeLang('es_ES') should succeed via preader_i18n overlay")
     assert(GetText("Exit PReader?") == "¿Salir de PReader?", "gettext must return Spanish overlay string")
-    assert(GetText("Webtoon Mode (Vertical Scroll)") == "Modo Webtoon (Scroll vertical)")
+    assert(GetText("Webtoon Mode (Vertical Scroll)") == "Modo Webtoon (desplazamiento vertical)")
     -- Upstream .mo translation must take precedence over overlay if present
     GetText.translation["Exit PReader?"] = "UPSTREAM_MO_WIN"
     assert(GetText("Exit PReader?") == "UPSTREAM_MO_WIN", "upstream .mo entry must retain precedence")
@@ -563,6 +566,167 @@ test("LuaSettings loads bundled gestures.koplugin and hotkeys.koplugin defaults.
     io.open = orig_io_open
     loadfile = orig_loadfile
     assert(ok_run, err_run)
+end)
+
+-- 7. UI: menus, first boot defaults and quickstart guide
+local function readRepoFile(rel)
+    local f = assert(io.open(repo_root .. "/" .. rel, "rb"))
+    local data = f:read("*a")
+    f:close()
+    return data
+end
+
+local function withModules(modules, fn)
+    local saved = {}
+    for name, mod in pairs(modules) do
+        saved[name] = package.loaded[name] or false
+        package.loaded[name] = mod
+    end
+    local ok, err = pcall(fn)
+    for name, mod in pairs(saved) do package.loaded[name] = mod or nil end
+    assert(ok, err)
+end
+
+local SEPARATOR = "----------------------------"
+local function loadOrder(name)
+    local order
+    withModules({ device = { hasExitOptions = function() return true end } }, function()
+        order = dofile(repo_root .. "/frontend/ui/elements/" .. name .. "_menu_order.lua")
+    end)
+    return order
+end
+
+local TABS = {
+    filemanager = "filemanager_settings setting tools search plus_menu main",
+    reader = "navi typeset setting tools search filemanager main",
+}
+
+test("Menus: every entry has one place, Biblioteca Visual and Komga come first", function()
+    for name, tabs in pairs(TABS) do
+        local order = loadOrder(name)
+        assert(table.concat(order["KOMenu:menu_buttons"], " ") == tabs, name .. ": top level tabs of v2026.07.1")
+        local seen = {}
+        for menu, items in pairs(order) do
+            for _, id in ipairs(items) do
+                if id ~= SEPARATOR then
+                    assert(not seen[id], ("%s: %s is both in %s and %s"):format(name, id, tostring(seen[id]), menu))
+                    seen[id] = menu
+                end
+            end
+        end
+        for menu in pairs(order) do
+            assert(menu == "KOMenu:menu_buttons" or seen[menu], name .. ": submenu out of reach: " .. menu)
+        end
+        assert(order.main[1] == "preader_library" and order.main[2] == "komga", name .. ": first entries")
+    end
+    assert(loadOrder("reader").typeset[1] == "preader_manga", "Modo Manga comes first")
+end)
+
+test("Menus: KOReader's MenuSorter keeps every entry, and each tab fits on one page", function()
+    -- What only exists with a plugin disabled by default, or on other devices
+    local absent = {}
+    for id in ([[autoturn battery_statistics book_shortcuts calibre find_book_in_calibre_catalog cloudstorage
+        doc_setting_tweak exporter move_to_archive news_downloader speed_reading_module_perception_expander
+        qrclipboard system_statistics text_editor synchronize_time terminal vocabbuilder wallabag ssh
+        toggle_bookmark start_content_selection start_bq plus_menu]]):gmatch("%S+") do absent[id] = true end
+    for name in pairs(TABS) do
+        for _, everything in ipairs({ true, false }) do
+            local order, items, expected = loadOrder(name), {}, 0
+            for _, ids in pairs(order) do
+                for _, id in ipairs(ids) do
+                    if id ~= SEPARATOR and (everything or not absent[id]) then items[id] = { text = id } end
+                end
+            end
+            for _ in pairs(items) do expected = expected + 1 end
+            items["KOMenu:menu_buttons"] = {}
+            local tabs
+            withModules({
+                datastorage = { getSettingsDir = function() return "/nonexistent" end },
+                dbg = { dassert = function(v, msg) assert(v, msg) end },
+                ["ffi/util"] = { orderedPairs = pairs },
+                gettext = function(str) return str end,
+                ["ui/menusorter"] = false,
+            }, function()
+                package.loaded["ui/menusorter"] = nil
+                tabs = require("ui/menusorter"):mergeAndSort(name, items, order)
+            end)
+            local found = 0
+            local function count(menu)
+                for _, item in ipairs(menu) do
+                    found = found + 1
+                    assert(not item.text:find("NEW:", 1, true), name .. ": orphan " .. item.text)
+                    if item.sub_item_table then count(item.sub_item_table) end
+                end
+            end
+            for _, tab in ipairs(tabs) do
+                found = found + 1
+                count(tab)
+                assert(everything or tab.id == "navi" or tab.id == "typeset" or #tab <= 10,
+                    ("%s: %s needs a second page (%d entries)"):format(name, tab.id, #tab))
+            end
+            assert(found == expected, ("%s: %d entries out of %d"):format(name, found, expected))
+        end
+    end
+end)
+
+test("reader.lua: new installs start in the library with a slim status bar, existing ones are left alone", function()
+    local src = readRepoFile("reader.lua")
+    local s = assert(src:find('if G_reader_settings:hasNot("preader_defaults_applied") then', 1, true))
+    local e = assert(src:find("\nlocal device_id", s, true))
+    local function boot(store)
+        local chunk = assert(loadstring(src:sub(s, e)))
+        setfenv(chunk, { pairs = pairs, G_reader_settings = {
+            hasNot = function(_, k) return store[k] == nil end,
+            readSetting = function(_, k) return store[k] end,
+            saveSetting = function(_, k, v) store[k] = v end,
+        } })
+        chunk()
+        return store
+    end
+    local fresh = boot({})
+    assert(fresh.start_with == "library", "start screen")
+    assert(fresh.kopt_zoom_mode_genus == 4 and fresh.kopt_zoom_mode_type == 2, "fit page")
+    assert(fresh.reader_footer_mode == 1, "visible")
+    -- Every setting must exist in ReaderFooter, with the same type
+    local footer_src = readRepoFile("frontend/apps/reader/modules/readerfooter.lua")
+    local defaults = footer_src:match("\nReaderFooter%.default_settings = (%b{})")
+    for key, value in pairs(fresh.footer) do
+        local default = assert(defaults:match("\n    " .. key .. " = ([^,\n]+)"), "unknown footer setting " .. key)
+        if default == "true" or default == "false" then assert(type(value) == "boolean", key) end
+        if tonumber(default) then assert(type(value) == "number", key) end
+    end
+    assert(footer_src:find("\n        dot    = ", 1, true), "separator")
+
+    assert(boot({ start_with = "last" }).start_with == "last", "own choice")
+    local imported = boot({ last_migration_date = 20260623 })
+    assert(imported.start_with == nil and imported.footer == nil, "settings of an existing KOReader")
+    local updated = boot({ preader_defaults_applied = true })
+    assert(updated.start_with == nil and updated.footer == nil, "PReader update")
+end)
+
+test("quickstart: Spanish guide is short and names the real menu entries", function()
+    local src = readRepoFile("frontend/ui/quickstart.lua")
+    assert(not src:find("3×3", 1, true), "the grid is 3×2")
+    local guide = assert(src:match("(# Guía rápida de PReader.-)Generado por PReader"))
+    assert(#guide < 3000, "two screens at most: " .. #guide)
+    local menu_icon = 'appbar.menu.svg"/> ➔ **'
+    local komga = assert(readRepoFile("plugins/komga.koplugin/common/l10n.lua"):match('%["Komga Manga"%] = "([^"]+)"'))
+    for _, text in ipairs({ "3×2", menu_icon .. "Biblioteca Visual**", menu_icon .. komga .. "**",
+            menu_icon .. "Ajustes de Biblioteca**", 'appbar.typeset.svg"/> ➔ **Modo Manga**', "➔ **Iniciar con**" }) do
+        assert(guide:find(text, 1, true), "missing: " .. text)
+    end
+    for icon in guide:gmatch('src="([^"]+)"') do readRepoFile(icon) end
+    -- Without it crengine hyphenates in English: "Bib-lioteca"
+    assert(src:find([[isSpanish(language) then
+                -- crengine hyphenates with the language of the document
+                quickstart_html = quickstart_html:gsub('<html>', '<html lang="es">')]], 1, true), "language of the document")
+    assert(readRepoFile("frontend/apps/filemanager/filemanagerconverter.lua"):find("<html>\\n", 1, true), "tag to replace")
+end)
+
+test("preader_i18n: the Modo Manga switch fits in one line", function()
+    local label = dofile(repo_root .. "/frontend/ui/preader_i18n.lua").ES["One-Tap Manga Mode (RTL + Spread Split)"]
+    assert(label == "Modo Manga (RTL + Dobles páginas)", label)
+    assert(readRepoFile("frontend/apps/reader/modules/readermanga.lua"):find('_("One-Tap Manga Mode (RTL + Spread Split)")', 1, true))
 end)
 
 print(string.format("\nCore Security Tests: %d passed, %d failed", passed, failed))

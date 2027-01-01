@@ -220,11 +220,27 @@ function KomgaClient.new(opts)
         json_block_timeout = tonumber(opts.json_block_timeout) or 10,
         json_total_timeout = tonumber(opts.json_total_timeout) or 30,
         retry_attempts = tonumber(opts.retry_attempts) or Retry.DEFAULT_ATTEMPTS,
+        -- Somebody is watching a list load: one retry, then say what is wrong. Files keep the full count.
+        json_retry_attempts = tonumber(opts.json_retry_attempts or opts.retry_attempts) or 2,
         retry_base_delay = tonumber(opts.retry_base_delay) or Retry.DEFAULT_BASE_DELAY,
         transport = opts.transport, -- optional injectable transport for unit tests
         sleep_fn = opts.sleep_fn,   -- optional injectable sleep for unit tests
     }, KomgaClient)
     return self
+end
+
+-- Same connection with short timeouts and no retries, for unattended refreshes: an unreachable
+-- server may cost a few seconds of background work, never a frozen screen.
+function KomgaClient:quick()
+    local copy = {}
+    for k, v in pairs(self) do copy[k] = v end
+    copy.json_block_timeout = 3
+    copy.json_total_timeout = 6
+    copy.image_block_timeout = 3
+    copy.image_total_timeout = 8
+    copy.retry_attempts = 1
+    copy.json_retry_attempts = 1
+    return setmetatable(copy, KomgaClient)
 end
 
 -- Build TLS configuration table applied to every HTTPS request.
@@ -533,7 +549,7 @@ function KomgaClient:requestJson(url, opts)
         headers = opts.headers,
     })
 
-    local attempts = opts.no_retry and 1 or (opts.attempts or self.retry_attempts)
+    local attempts = opts.no_retry and 1 or (opts.attempts or self.json_retry_attempts)
     local res, err, raw_code = Retry.run(function()
         local r, e, rc = self:_performRequest({
             url = url,
@@ -689,13 +705,24 @@ function KomgaClient:getBooksForSeries(seriesId, opts)
 end
 
 -- Books & Discovery
-function KomgaClient:getBooksInProgress()
+-- `limit` asks for just the first N books (hub card) instead of walking every page.
+function KomgaClient:getBooksInProgress(limit)
+    if limit then
+        local raw, err, code = self:requestJson(KomgaParse.buildBooksInProgressUrl(self.base_url, 0, limit))
+        if not raw then return nil, err, code end
+        return KomgaParse.parseBooksPage(raw)
+    end
     return self:_fetchAllPages(function(page, size)
         return KomgaParse.buildBooksInProgressUrl(self.base_url, page, size)
     end, KomgaParse.parseBooksPage)
 end
 
-function KomgaClient:getOnDeck()
+function KomgaClient:getOnDeck(limit)
+    if limit then
+        local raw, err, code = self:requestJson(KomgaParse.buildOnDeckUrl(self.base_url, 0, limit))
+        if not raw then return nil, err, code end
+        return KomgaParse.parseBooksPage(raw)
+    end
     return self:_fetchAllPages(function(page, size)
         return KomgaParse.buildOnDeckUrl(self.base_url, page, size)
     end, KomgaParse.parseBooksPage)
@@ -867,8 +894,8 @@ function KomgaClient:_downloadImage(url)
         url = url,
         method = "GET",
         headers = headers,
-        block_timeout = 10,
-        total_timeout = 20,
+        block_timeout = self.image_block_timeout or 10,
+        total_timeout = self.image_total_timeout or 20,
     })
     if not res then return nil, err, code end
     if type(res.code) ~= "number" or res.code < 200 or res.code >= 300 then

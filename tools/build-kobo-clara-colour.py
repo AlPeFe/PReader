@@ -50,6 +50,7 @@ PREADER_OVERLAY_FILES = [
     "frontend/ui/elements/reader_menu_order.lua",
     # FileManager & Reader modules
     "frontend/apps/filemanager/filemanager.lua",
+    "frontend/apps/filemanager/filemanagermenu.lua",
     "frontend/apps/filemanager/filemanagerutil.lua",
     "frontend/apps/reader/readerui.lua",
     "frontend/apps/reader/modules/readerback.lua",

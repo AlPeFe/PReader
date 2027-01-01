@@ -218,7 +218,7 @@ function CoverCache:fetchCover(client, kind, id, last_modified, opts)
     local sz = fileSize(full_path)
     local entry = self.entries[key_or_err]
     if sz and sz > 0 and not opts.force then
-        if opts.never_update or (entry and entry.last_modified == tostring(last_modified or "")) then
+        if opts.never_update or self:isFresh(kind, id, last_modified) then
             if entry then
                 entry.atime = self:_now()
                 self.dirty = true
@@ -231,24 +231,64 @@ function CoverCache:fetchCover(client, kind, id, last_modified, opts)
         return (sz and sz > 0) and full_path or nil
     end
 
-    local bytes, err
+    local bytes, err, code
     if kind == "series" then
-        bytes, err = client:downloadSeriesThumbnail(id)
+        bytes, err, code = client:downloadSeriesThumbnail(id)
     elseif kind == "collection" then
-        bytes, err = client:downloadCollectionThumbnail(id)
+        bytes, err, code = client:downloadCollectionThumbnail(id)
     elseif kind == "readlist" then
-        bytes, err = client:downloadReadListThumbnail(id)
+        bytes, err, code = client:downloadReadListThumbnail(id)
     elseif kind == "book" then
-        bytes, err = client:downloadBookThumbnail(id)
+        bytes, err, code = client:downloadBookThumbnail(id)
     else
         return nil, "invalid cover kind"
     end
 
     if not bytes then
-        return (sz and sz > 0) and full_path or nil, err
+        return (sz and sz > 0) and full_path or nil, err or "cover unavailable", code
     end
 
     return self:putCover(kind, id, bytes, last_modified)
+end
+
+-- True when a cover is on disk and matches the server's `last_modified` (or no date is known).
+function CoverCache:isFresh(kind, id, last_modified)
+    local full_path, key_or_err = PathUtil.coverFilePath(self.covers_dir, kind, id, "jpg")
+    if not full_path then return false end
+    local sz = fileSize(full_path)
+    if not sz or sz <= 0 then return false end
+    local wanted = tostring(last_modified or "")
+    local entry = self.entries[key_or_err]
+    return wanted == "" or (entry ~= nil and entry.last_modified == wanted)
+end
+
+-- Fetch ONE cover for a menu entry: the menus call this once per UI tick so taps are never blocked
+-- by a whole page of downloads. `attempted[key]` remembers failures: "gone" (404, never retried in
+-- this session) or "failed" (retried the next time the page is visited).
+function CoverCache:fetchOneForEntry(client, entry, attempted, opts)
+    if type(entry) ~= "table" or not entry.cover_type or not entry.cover_id or not client then
+        return nil, "skipped"
+    end
+    opts = opts or {}
+    local key = CoverCache.entryKey(entry)
+    local ok_call, path, err, code = pcall(self.fetchCover, self, client,
+        entry.cover_type, entry.cover_id, entry.last_modified or "",
+        { never_update = opts.never_update == true })
+    if ok_call and path and not err then
+        if attempted then attempted[key] = "ok" end
+        entry.cover_path = path
+        if self.dirty then self:flushIndex() end
+        return path
+    end
+    local gone = ok_call and (code == 404 or tostring(err):find("404", 1, true) ~= nil)
+    if attempted then attempted[key] = gone and "gone" or "failed" end
+    if ok_call and path then entry.cover_path = path end
+    return nil, gone and "gone" or "failed"
+end
+
+-- lastModified is part of the key, so a cover replaced on the server is requested again.
+function CoverCache.entryKey(entry)
+    return tostring(entry.cover_type) .. "_" .. tostring(entry.cover_id) .. "@" .. tostring(entry.last_modified or "")
 end
 
 -- Fetch missing covers for a visible page slice of menu entries (e.g. Page 2, 3, ... in Grid/List).
@@ -265,26 +305,17 @@ function CoverCache:fetchMissingForEntries(client, entries, opts)
 
     for _, entry in ipairs(entries) do
         if type(entry) == "table" and entry.cover_type and entry.cover_id then
-            local key = tostring(entry.cover_type) .. "_" .. tostring(entry.cover_id)
+            local key = CoverCache.entryKey(entry)
             local cached = self:getCoverPath(entry.cover_type, entry.cover_id)
-            if cached then
-                entry.cover_path = cached
+            local fresh = cached and (never_update or not client
+                or self:isFresh(entry.cover_type, entry.cover_id, entry.last_modified))
+            if cached then entry.cover_path = cached end
+            if fresh then
                 result.hits = result.hits + 1
-            elseif attempted and attempted[key] then
+            elseif attempted and attempted[key] == "gone" then
                 result.skipped = result.skipped + 1
             elseif client then
-                if attempted then attempted[key] = true end
-                local ok_call, path = pcall(
-                    self.fetchCover,
-                    self,
-                    client,
-                    entry.cover_type,
-                    entry.cover_id,
-                    entry.last_modified or "",
-                    { never_update = never_update }
-                )
-                if ok_call and path then
-                    entry.cover_path = path
+                if self:fetchOneForEntry(client, entry, attempted, { never_update = never_update }) then
                     result.fetched = result.fetched + 1
                 else
                     result.failed = result.failed + 1

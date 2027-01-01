@@ -2,6 +2,8 @@
 -- PReader Komga Manga Extension — Pure URL Builders & Null-Safe Komga DTO Parsers
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
+local L10n = require("common/l10n")
+
 local KomgaParse = {}
 
 -- RFC 3986 percent-encoder for BOTH path segments and query parameter values.
@@ -347,7 +349,7 @@ function KomgaParse.parseSeries(s)
         id = s.id,
         libraryId = asString(s.libraryId) or "",
         name = asString(s.name) or "",
-        title = asString(md.title) or asString(s.name) or "Untitled",
+        title = asString(md.title) or asString(s.name) or L10n.t("Untitled"),
         titleSort = asString(md.titleSort) or asString(md.title) or asString(s.name) or "",
         status = asString(md.status) or "",
         summary = asString(md.summary) or asString(bmd.summary) or "",
@@ -462,7 +464,7 @@ function KomgaParse.parseCollectionsPage(t)
             local sids = parseStringList(c.seriesIds)
             items[#items + 1] = {
                 id = c.id,
-                name = asString(c.name) or "Untitled Collection",
+                name = asString(c.name) or L10n.t("Untitled"),
                 ordered = asBool(c.ordered),
                 seriesIds = sids,
                 seriesCount = #sids,
@@ -483,7 +485,7 @@ function KomgaParse.parseReadList(r)
     local bids = parseStringList(r.bookIds)
     return {
         id = r.id,
-        name = asString(r.name) or "Untitled Read List",
+        name = asString(r.name) or L10n.t("Untitled"),
         summary = asString(r.summary) or "",
         ordered = asBool(r.ordered),
         bookIds = bids,

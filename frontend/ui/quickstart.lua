@@ -17,7 +17,9 @@ local QuickStart = {
     quickstart_force_show_version = 2021070000,
 }
 
-local language = G_reader_settings:readSetting("language") or "en"
+-- Without a language setting, the UI follows the environment (on Kobo, the language set in Nickel): so do we.
+local language = G_reader_settings:readSetting("language") or _.current_lang
+if not language or language == "C" then language = "en" end
 local version = Version:getNormalizedCurrentVersion()
 local rev = Version:getCurrentRevision()
 
@@ -34,7 +36,7 @@ li { margin: 0.5em 0; page-break-inside: avoid; }
 blockquote { text-align: center; page-break-before: avoid; page-break-inside: avoid; } /* Markdown lines starting with '>' */
 
 /* Inline image (icons) */
-p img, blockquote img { height: 1.5em; vertical-align: bottom; }
+p img, li img, blockquote img { height: 1.5em; vertical-align: bottom; }
 
 /* Standalone image (UI screenshots) */
 div.img-block { text-align: center; margin: 0.5em; }
@@ -54,50 +56,36 @@ if PReaderI18n.isSpanish(language) then
     table.insert(quickstart_guide, [[
 <div class="logo">![PReader](resources/koreader.svg)</div>
 
-# Guía rápida de PReader v3.0 (Kobo Clara Colour)
+# Guía rápida de PReader
 
-* [Biblioteca Visual y Manga](#preader)
-* [Interfaz táctil](#ui)
-* [Komga: Streaming y Descarga Masiva](#komga)
-* [Motor Kaleido 3 y Modo Webtoon](#kaleido)
-* [Más información](#more)
+Toca el borde superior de la pantalla para abrir el **menú**:
 
----
-**PReader v3.0** es una edición de KOReader diseñada específicamente para **Kobo Clara Colour** (Kaleido 3 / MT8113T / 512 MB RAM) con Biblioteca Visual de portadas, agrupación inteligente de manga, cliente Komga con streaming y listas de lectura, motor híbrido 300 PPI B&N / 150 PPI Color y modo Webtoon. Código fuente: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+- <img alt="Menú" src="resources/icons/mdlight/appbar.menu.svg"/> ➔ **Biblioteca Visual**: tus libros y manga.
+- <img alt="Menú" src="resources/icons/mdlight/appbar.menu.svg"/> ➔ **Manga en Komga**: tu servidor.
+- <img alt="Documento" src="resources/icons/mdlight/appbar.typeset.svg"/> ➔ **Modo Manga**, con un cómic abierto.
 
-## Biblioteca Visual y Manga <a id="preader"></a>
+## Biblioteca Visual
 
-- Abre **MENÚ SUPERIOR ➔ Biblioteca Visual** (disponible en el menú principal y en Herramientas) para explorar tus libros y mangas por portadas en cuadrícula 3×3 a color.
-- Añade tus carpetas locales (por ejemplo `/mnt/onboard/Libros`, `/mnt/onboard/Manga` o `/mnt/onboard/Komga`) en modo **Auto**, **Libros** o **Manga** y pulsa **Re-escanear ahora**.
-- Los archivos sueltos de manga (incluso con nombres mezclados de tomos, capítulos o grupos de scanlation) se agrupan automáticamente en una única **tarjeta de serie** ordenada por volumen y capítulo, con botón de 1 toque **Continuar leyendo**.
-- Filtra al instante por **Todo**, **Libros**, **Manga**, **Leyendo**, **No leídos** o **Terminados**.
+- PReader se abre aquí: portadas en cuadrícula de 3×2 y los tomos de cada serie agrupados en una sola tarjeta.
+- Arriba, a un toque: **Todo**, **Libros**, **Manga**, **Leyendo** y **Komga**.
+- Copia tus archivos en las carpetas `Libros` y `Manga` del Kobo, o añade otras en <img alt="Menú" src="resources/icons/mdlight/appbar.menu.svg"/> ➔ **Ajustes de Biblioteca**.
+- **✕** lleva al explorador de archivos. Para arrancar en otra pantalla, ve allí a <img alt="Explorador" src="resources/icons/mdlight/appbar.filebrowser.svg"/> ➔ **Iniciar con**.
 
-## Interfaz táctil <a id="ui"></a>
+## Komga
 
-<div class="img-block">![Zonas táctiles](resources/quickstart/touchzones.png)</div>
+- La primera vez, escribe la dirección de tu servidor y tu clave API.
+- Lee sin descargar, o descarga capítulos y series para leer sin conexión.
 
-- Toca o desliza hacia abajo en la zona superior para abrir el **MENÚ SUPERIOR**, o toca la zona inferior para el **MENÚ INFERIOR**.
-- Mantén pulsada cualquier opción para establecerla como **valor predeterminado**.
-- Asigna gestos rápidos (**MENÚ SUPERIOR ➔ Toques y gestos**) para **Abrir Biblioteca Visual**, **Alternar Modo Manga**, **Alternar Modo Webtoon**, **Cambiar contraste LUT** o **Sincronizar suscripciones de Komga**.
+## Modo Manga
 
-## Komga: Streaming y Descarga Masiva <a id="komga"></a>
+- Lectura de derecha a izquierda, con las páginas dobles divididas en dos.
+- En el mismo menú: **Modo Webtoon**, **Contraste de tinta** y ajustes de color.
 
-- Abre **Herramientas ➔ Komga Manga** para acceder al panel principal con **Continuar leyendo** (funciona con o sin conexión), **★ Sincronizar suscripciones** y **📑 Listas de lectura**.
-- Mantén pulsada cualquier serie o lista de lectura para **⚡ Leer en streaming (Sin descargar)**, **Descargar serie completa / no leídos** o **★ Suscribirte**.
-- Cambia entre varios **Perfiles de servidor** (LAN local / HTTPS remoto) con soporte nativo para cabeceras **Cloudflare Zero Trust** (`CF-Access-Client-Id` / `CF-Access-Client-Secret`).
+## Al leer
 
-## Motor Kaleido 3 y Modo Webtoon <a id="kaleido"></a>
-
-- Dentro de cualquier manga o cómic, abre **MENÚ SUPERIOR ➔ Modo Manga (Clara Colour)** para activar:
-  - **Modo Manga en 1 toque** (lectura RTL + división automática de dobles páginas con indicador `1/2 ◀` o auto-rotación a horizontal).
-  - **Modo Webtoon (Scroll vertical)** con autodetección automática de tiras verticales y ajuste al ancho sin cortes.
-  - **Contraste tinta LUT Manga** (`Desactivado` / `Sutil` / `Nítido` / `Tinta profunda`) y **Recorte inteligente de márgenes (FFI rápido)**.
-  - **Filtro anti-arcoíris de tramas**, **Realce de saturación en color** (1.28×) y **Refresco inteligente anti-ghosting**.
-
-## Más información <a id="more"></a>
-
-- Repositorio oficial y actualizaciones: [https://github.com/AlPeFe/PReader](https://github.com/AlPeFe/PReader)
-- Documentación de KOReader y comunidad MobileRead: [https://github.com/koreader/koreader](https://github.com/koreader/koreader)
+- Toca los lados para pasar página, y el borde inferior para ajustar la página o la letra.
+- Toca la barra de estado para ocultarla.
+- Luz, modo nocturno, Wi-Fi y gestos: <img alt="Ajustes" src="resources/icons/mdlight/appbar.settings.svg"/>.
 
 ---
 ]] .. T([[<div class="generated">Generado por PReader %1.</div>]], rev))
@@ -119,7 +107,7 @@ elseif Device:hasScreenKB() or Device:hasSymKey() then
 * [More info](#more)
 
 ---
-PReader v3.0 is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+PReader is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) --insert toc
 else
@@ -139,7 +127,7 @@ else
 * [More info](#more)
 
 ---
-PReader v3.0 is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
+PReader is a Kobo Clara Colour manga-focused fork of KOReader with a Visual Cover Library (smart fuzzy manga grouping), Kaleido 3 hybrid 300 PPI B&W / 150 PPI Color rendering, Webtoon vertical scroll mode, adaptive B&W LUT ink contrast, fast FFI smart margin auto-crop, and a built-in Komga client with on-demand streaming, Read Lists, series subscriptions, and Cloudflare Zero Trust support. Source: [AlPeFe/PReader](https://github.com/AlPeFe/PReader).
 ]])
     ) -- insert toc
 end
@@ -147,10 +135,10 @@ end
 if not PReaderI18n.isSpanish(language) then
 table.insert(quickstart_guide, _([[## Kobo Clara Colour, Visual Library & Komga <a id="preader"></a>
 
-- **Visual Cover Library (Biblioteca Visual)**: Open **TOP MENU ➔ Biblioteca Visual** (in Main or Tools) to browse local Books & Manga in a 3×3 color cover grid. Add multiple folders (`Auto` / `Books` / `Manga`) — messy manga chapter/volume filenames automatically merge into single sorted **Series Cards** with 1-tap **Continue Reading**.
-- **Kaleido 3 Manga & Webtoon Engine**: Open **TOP MENU ➔ Manga Mode (Clara Colour)** while reading to toggle RTL Manga Mode, **Webtoon Mode (Vertical Scroll)** (with automatic webtoon detection), **Black/White LUT Contrast** (`Off` / `Subtle` / `Crisp` / `Deep Ink`), **Fast FFI Smart Margin Auto-Crop**, **Anti-Rainbow Screentone Filter**, **Wide Spread Mode** (`Split in Portrait` with corner half indicator or `Auto-rotate to Landscape`), and **Color Saturation Boost**.
-- **Komga Manga Client**: Open **Tools ➔ Komga Manga** to resume via the **Continue Reading** hero (online & offline), browse **📑 Read Lists**, long-press any series/chapter/read list to **⚡ Stream Now (No Download)**, **Download**, or **★ Subscribe**, tap **★ Sync Subscriptions** with live MB/s speed & ETA, and switch **Server Profiles** (with optional **Cloudflare Zero Trust** headers).
-- **Quick Gestures**: Bind **Open Visual Library**, **Toggle Manga Mode**, **Toggle Webtoon Mode**, **Cycle Manga Contrast**, **Toggle Smart Margin Auto-Crop**, or **Komga Sync Subscriptions** to any gesture via **TOP MENU ➔ Taps and gestures**.
+- **Visual Library**: Open **TOP MENU ➔ <img alt="Menu" src="resources/icons/mdlight/appbar.menu.svg"/> ➔ Visual Library** to browse local Books & Manga in a 3×2 color cover grid. Add multiple folders (`Auto` / `Books` / `Manga`) — messy manga chapter/volume filenames automatically merge into single sorted **Series Cards** with 1-tap **Continue Reading**.
+- **Kaleido 3 Manga & Webtoon Engine**: Open **TOP MENU ➔ <img alt="Typesettings" src="resources/icons/mdlight/appbar.typeset.svg"/> ➔ Manga Mode (Clara Colour)** while reading to toggle RTL Manga Mode, **Webtoon Mode (Vertical Scroll)** (with automatic webtoon detection), **Black/White LUT Contrast** (`Off` / `Subtle` / `Crisp` / `Deep Ink`), **Fast FFI Smart Margin Auto-Crop**, **Anti-Rainbow Screentone Filter**, **Wide Spread Mode** (`Split in Portrait` with corner half indicator or `Auto-rotate to Landscape`), and **Color Saturation Boost**.
+- **Komga Manga Client**: Open **TOP MENU ➔ <img alt="Menu" src="resources/icons/mdlight/appbar.menu.svg"/> ➔ Komga Manga** (or **Komga** at the top of the Visual Library) to resume via the **Continue Reading** hero (online & offline), browse **Read Lists**, long-press any series/chapter/read list to **⚡ Stream Now (No Download)**, **Download**, or **★ Subscribe**, tap **★ Sync Subscriptions** with live MB/s speed & ETA, and switch **Server Profiles** (with optional **Cloudflare Zero Trust** headers).
+- **Quick Gestures**: Bind **Open Visual Library**, **Toggle Manga Mode**, **Toggle Webtoon Mode**, **Cycle Manga Contrast**, **Toggle Smart Margin Auto-Crop**, or **Komga Sync Subscriptions** to any gesture via **TOP MENU ➔ <img alt="Settings" src="resources/icons/mdlight/appbar.settings.svg"/> ➔ Taps and gestures**.
 ]])
 )
 
@@ -526,6 +514,10 @@ function QuickStart:getQuickStart()
             relpath = relpath .. dst
             relpath = relpath:gsub("//", "/") -- make it prettier
             quickstart_html = quickstart_html:gsub([[src="resources/]], [[src="]]..relpath..[[resources/]])
+            if PReaderI18n.isSpanish(language) then
+                -- crengine hyphenates with the language of the document
+                quickstart_html = quickstart_html:gsub('<html>', '<html lang="es">')
+            end
             if Language:isLanguageRTL(language) then
                 quickstart_html = quickstart_html:gsub('<html>', '<html dir="rtl">')
             end

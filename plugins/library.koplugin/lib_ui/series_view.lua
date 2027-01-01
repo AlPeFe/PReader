@@ -1,26 +1,25 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- PReader Visual Cover Library — Manga Series View
--- Features a 1-tap "Continuar leyendo (Tomo/Cap X)" hero button at the top + sorted
--- Grid/List of all volumes and chapters with crisp read/unread/in-progress badges.
+-- A 1-tap "Continue reading (Vol. X)" button on top of the sorted grid/list of volumes and chapters.
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Button = require("ui/widget/button")
 local ButtonDialog = require("ui/widget/buttondialog")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
-local Font = require("ui/font")
-local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
 local LineWidget = require("ui/widget/linewidget")
 local TextViewer = require("ui/widget/textviewer")
-local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 
+local Components = require("lib_ui/components")
 local L10n = require("lib_common/l10n")
 local LibraryGridMenu = require("lib_ui/grid_menu")
+local SeriesGrouper = require("lib_domain/series_grouper")
 
 local _ = L10n.t
 local T = L10n.template
@@ -28,257 +27,239 @@ local Screen = Device.screen
 
 local SeriesView = {}
 
-local function formatSeriesStatus(card)
-    if card.status == "complete" then
-        return _("Finished")
-    elseif card.status == "reading" then
-        return _("In progress")
-    end
-    return _("New")
-end
+-- The open view: { plugin, card, menu, ascending, view_mode }
+local current
 
-local function chapterStatusBadge(item)
-    local st = item.status or "new"
+local function itemStatus(item)
     local pct = tonumber(item.percent_finished) or 0
-    if st == "complete" or pct >= 0.98 then
-        return _("Read"), true
-    elseif st == "reading" or pct > 0 then
-        return string.format("%d%%", math.floor(pct * 100 + 0.5)), false
+    if item.status == "complete" or pct >= 0.98 then
+        return "complete", 1
+    elseif item.status == "reading" or pct > 0 then
+        return "reading", pct
     end
-    return _("New"), false
+    return "new", 0
 end
 
-local function buildHeroLabel(card)
-    local target = card.continue_item or (card.items and card.items[1])
-    local label = target and target.order and target.order.short_label or (target and target.filename) or ""
+local function itemStatusText(item)
+    local status, pct = itemStatus(item)
+    if status == "complete" then return _("Read") end
+    if status == "reading" and pct > 0 then return T("%1% read", Components.percent(pct)) end
+    return Components.statusText(status)
+end
+
+local function heroLabel(card)
+    local label = card.continue_item and SeriesGrouper.shortLabel(card.continue_item) or ""
     if card.status == "complete" then
-        return "↺ " .. T("Read again (%1)", label)
+        return T("Read again (%1)", label)
     elseif card.status == "reading" then
-        return "▶ " .. T("Continue reading (%1)", label)
+        return T("Continue reading (%1)", label)
     end
-    return "▶ " .. T("Start reading (%1)", label)
+    return T("Start reading (%1)", label)
 end
 
 local function showChapterDetails(item, card)
-    local lines = {
-        T("Series: %1", card.title or ""),
-        T("File: %1", item.filename or ""),
-        T("Format: %1", (item.ext or ""):upper()),
-        T("Status: %1", (chapterStatusBadge(item))),
-        "",
-        item.path or "",
-    }
     UIManager:show(TextViewer:new{
-        title = (item.order and item.order.short_label) or item.filename or _("Details"),
-        text = table.concat(lines, "\n"),
+        title = SeriesGrouper.shortLabel(item),
+        text = table.concat({
+            T("Series: %1", card.title),
+            T("Status: %1", itemStatusText(item)),
+            T("Format: %1", (item.ext or ""):upper()),
+            T("File: %1", item.path),
+        }, "\n"),
     })
 end
 
-function SeriesView.show(plugin, card, on_close_refresh)
-    if type(card) ~= "table" then return end
+local function showChapterActions(view, item, title)
+    local dlg
+    local function action(text, fn)
+        return {{
+            text = text,
+            callback = function()
+                UIManager:close(dlg)
+                if fn then fn() end
+            end,
+        }}
+    end
+    dlg = ButtonDialog:new{
+        title = title,
+        title_align = "center",
+        buttons = {
+            action(_("Open"), function() view.plugin:openBookFile(item.path) end),
+            action(_("Details"), function() showChapterDetails(item, view.card) end),
+            action(_("Refresh cover"), function()
+                view.plugin.cover_cache:resolveCover({ type = "book", path = item.path },
+                    { force = true, skip_folder_cover = true })
+                SeriesView.refresh()
+            end),
+            action(_("Show in file manager"), function()
+                view.plugin:openInFileManager(item.path)
+            end),
+            action(_("Cancel")),
+        },
+    }
+    UIManager:show(dlg)
+end
 
-    local ascending = true
-    local view_mode = plugin.settings:get("view_mode", "list")
-    local menu
-
-    local function buildEntries()
-        local items = card.items or {}
-        local ordered = {}
-        if ascending then
-            for i = 1, #items do ordered[i] = items[i] end
-        else
-            for i = #items, 1, -1 do ordered[#ordered + 1] = items[i] end
+local function buildEntries(view)
+    local plugin, items = view.plugin, view.card.items
+    local auto_covers = plugin.settings:get("auto_extract_covers", true)
+    local entries = {}
+    for i = 1, #items do
+        local item = items[view.ascending and i or #items + 1 - i]
+        local status, pct = itemStatus(item)
+        local label = SeriesGrouper.shortLabel(item)
+        local title = label
+        if item.comicinfo and item.comicinfo.title and item.comicinfo.title ~= "" then
+            title = label .. " — " .. item.comicinfo.title
         end
+        local cover_card = { type = "book", path = item.path }
 
-        local entries = {}
-        local auto_covers = plugin.settings:get("auto_extract_covers", true)
-        for __, it in ipairs(ordered) do
-            local item = it
-            local badge_text, inverted = chapterStatusBadge(item)
-            local short_lbl = (item.order and item.order.short_label) or item.filename
-            local title_str = short_lbl
-            if item.comicinfo and item.comicinfo.title and item.comicinfo.title ~= "" then
-                title_str = short_lbl .. " — " .. item.comicinfo.title
-            end
+        entries[i] = {
+            text = title,
+            title = title,
+            subtitle = itemStatusText(item),
+            placeholder = label,
+            status_badge = status == "complete" and _("Read") or nil,
+            progress_ratio = pct,
+            peek_cover = function()
+                local path, pending = plugin.cover_cache:resolveCover(cover_card,
+                    { cache_only = true, skip_folder_cover = true })
+                return path, pending and auto_covers
+            end,
+            resolve_cover = function()
+                return plugin.cover_cache:resolveCover(cover_card, { skip_folder_cover = true })
+            end,
+            callback = function() plugin:openBookFile(item.path) end,
+            hold_callback = function() showChapterActions(view, item, title) end,
+        }
+    end
+    return entries
+end
 
-            local sub_parts = { badge_text }
-            if item.filename and item.filename ~= short_lbl then
-                sub_parts[#sub_parts + 1] = item.filename
-            end
+local function subtitle(card)
+    local summary = Components.seriesSummary(card)
+    if card.author and card.author ~= "" then
+        return card.author .. Components.SEPARATOR .. summary
+    end
+    return summary
+end
 
-            entries[#entries + 1] = {
-                text = title_str,
-                title = title_str,
-                subtitle = table.concat(sub_parts, "  •  "),
-                format_badge = (item.ext or "CBZ"):upper(),
-                status_badge = badge_text,
-                status_inverted = inverted,
-                progress_ratio = item.percent_finished or 0,
-                no_cover = (view_mode == "list"),
-                resolve_cover = function()
-                    if not plugin.cover_cache then return nil end
-                    return plugin.cover_cache:resolveCover({
-                        type = "book",
-                        id = "ch_" .. (item.path or ""),
-                        path = item.path,
-                        representative_path = item.path,
-                    }, {
-                        cache_only = not auto_covers,
-                        skip_folder_cover = true,
-                    })
-                end,
-                callback = function()
-                    if menu then UIManager:close(menu) end
-                    plugin:openBookFile(item.path)
-                end,
-                hold_callback = function()
-                    local dlg
-                    dlg = ButtonDialog:new{
-                        title = title_str,
-                        buttons = {
-                            {{
-                                text = _("Open"),
-                                callback = function()
-                                    UIManager:close(dlg)
-                                    if menu then UIManager:close(menu) end
-                                    plugin:openBookFile(item.path)
-                                end,
-                            }},
-                            {{
-                                text = _("Details"),
-                                callback = function()
-                                    UIManager:close(dlg)
-                                    showChapterDetails(item, card)
-                                end,
-                            }},
-                            {{
-                                text = _("Cancel"),
-                                callback = function() UIManager:close(dlg) end,
-                            }},
-                        },
-                    }
-                    UIManager:show(dlg)
-                end,
-            }
-        end
-        return entries
+local function buildHeroBanner(view, avail_w)
+    local pad = Screen:scaleBySize(14)
+    local gap = Screen:scaleBySize(8)
+    local width = avail_w - pad * 2
+    local card = view.card
+    local half_w = math.floor((width - gap) / 2)
+
+    local function smallButton(text, callback)
+        return Button:new{
+            text = text,
+            width = half_w,
+            bordersize = Screen:scaleBySize(1),
+            radius = 0,
+            padding = Screen:scaleBySize(5),
+            text_font_size = 16,
+            text_font_bold = false,
+            show_parent = view.menu,
+            callback = callback,
+        }
     end
 
-    local function buildHeroBanner(avail_w)
-        local pad_h = Screen:scaleBySize(14)
-        local pad_v = Screen:scaleBySize(10)
-        local btn_w = math.max(120, avail_w - pad_h * 2)
-        local target = card.continue_item or (card.items and card.items[1])
-
-        local summary_str = T("%1/%2 read", card.completed_count or 0, card.total_count or 0)
-            .. "  •  " .. formatSeriesStatus(card)
-        if (card.unread_count or 0) > 0 then
-            summary_str = summary_str .. "  •  "
-                .. ((card.unread_count == 1) and _("1 new") or T("%1 new", card.unread_count))
-        end
-
-        local hero_btn = Button:new{
-            text = buildHeroLabel(card),
-            width = btn_w,
-            bordersize = math.max(2, Screen:scaleBySize(2)),
-            radius = Screen:scaleBySize(6),
-            padding = Screen:scaleBySize(8),
-            text_font_size = 18,
+    local group = VerticalGroup:new{
+        align = "center",
+        Button:new{
+            text = heroLabel(card),
+            width = width,
+            bordersize = Screen:scaleBySize(2),
+            radius = 0,
+            padding = Screen:scaleBySize(9),
+            text_font_size = 20,
             text_font_bold = true,
+            show_parent = view.menu,
             callback = function()
-                if target and target.path then
-                    if menu then UIManager:close(menu) end
-                    plugin:openBookFile(target.path)
-                end
+                if card.continue_item then view.plugin:openBookFile(card.continue_item.path) end
             end,
-        }
+        },
+        VerticalSpan:new{ width = gap },
+        HorizontalGroup:new{
+            align = "center",
+            smallButton(view.ascending and _("Ascending (1 → N)") or _("Descending (N → 1)"), function()
+                view.ascending = not view.ascending
+                SeriesView.refresh(1)
+            end),
+            HorizontalSpan:new{ width = gap },
+            smallButton(T("View mode: %1", view.view_mode == "grid" and _("Grid") or _("List")), function()
+                view.view_mode = view.view_mode == "grid" and "list" or "grid"
+                SeriesView.refresh(1)
+            end),
+        },
+    }
+    return VerticalGroup:new{
+        align = "left",
+        CenterContainer:new{
+            dimen = Geom:new{ w = avail_w, h = group:getSize().h + 2 * gap },
+            group,
+        },
+        LineWidget:new{
+            dimen = Geom:new{ w = avail_w, h = Screen:scaleBySize(1) },
+            background = Blitbuffer.COLOR_GRAY,
+        },
+    }
+end
 
-        local small_btn_w = math.floor((btn_w - Screen:scaleBySize(10)) / 2)
-        local sort_btn = Button:new{
-            text = ascending and _("Ascending (1 → N)") or _("Descending (N → 1)"),
-            width = small_btn_w,
-            bordersize = 1,
-            padding = Screen:scaleBySize(4),
-            text_font_size = 14,
-            callback = function()
-                ascending = not ascending
-                if menu then
-                    menu:switchItemTable(card.title, buildEntries(), 1)
-                end
-            end,
-        }
-        local view_btn = Button:new{
-            text = (view_mode == "grid") and (_("View mode") .. ": " .. _("List")) or (_("View mode") .. ": " .. _("Grid")),
-            width = small_btn_w,
-            bordersize = 1,
-            padding = Screen:scaleBySize(4),
-            text_font_size = 14,
-            callback = function()
-                view_mode = (view_mode == "grid") and "list" or "grid"
-                if menu then
-                    menu.view_mode = view_mode
-                    menu:switchItemTable(card.title, buildEntries(), 1)
-                end
-            end,
-        }
+-- Rebuild the open view. page: 1 to go back to the first page, nil to stay on the current one.
+function SeriesView.refresh(page)
+    local view = current
+    if not view then return end
+    -- The library may have been regrouped since the view was opened
+    view.card = view.plugin.index:findSeriesCard(view.card.representative_path) or view.card
+    view.menu.view_mode = view.view_mode
+    view.menu:switchItemTable(view.card.title, buildEntries(view), page or -1, nil, subtitle(view.card))
+end
 
-        return VerticalGroup:new{
-            align = "left",
-            FrameContainer:new{
-                width = avail_w,
-                padding_top = pad_v,
-                padding_bottom = pad_v,
-                padding_left = pad_h,
-                padding_right = pad_h,
-                bordersize = 0,
-                background = Blitbuffer.COLOR_WHITE,
-                VerticalGroup:new{
-                    align = "center",
-                    TextWidget:new{
-                        text = summary_str,
-                        face = Font:getFace("smallinfofont", 15),
-                        fgcolor = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
-                        max_width = btn_w,
-                    },
-                    VerticalSpan:new{ width = Screen:scaleBySize(8) },
-                    hero_btn,
-                    VerticalSpan:new{ width = Screen:scaleBySize(8) },
-                    HorizontalGroup:new{
-                        align = "center",
-                        sort_btn,
-                        HorizontalSpan:new{ width = Screen:scaleBySize(10) },
-                        view_btn,
-                    },
-                },
-            },
-            LineWidget:new{
-                dimen = Geom:new{ w = avail_w, h = math.max(1, Screen:scaleBySize(1)) },
-                background = Blitbuffer.COLOR_GRAY,
-            },
-        }
-    end
+-- State to reopen this view after reading, or nil when it is closed.
+function SeriesView.captureState()
+    if not current then return nil end
+    return {
+        path = current.card.representative_path,
+        page = current.menu.page,
+        ascending = current.ascending,
+        view_mode = current.view_mode,
+    }
+end
 
-    menu = LibraryGridMenu:new{
-        title = card.title or _("Manga"),
-        item_table = buildEntries(),
-        view_mode = view_mode,
+function SeriesView.close()
+    if current then UIManager:close(current.menu) end
+end
+
+function SeriesView.show(plugin, card, restore)
+    if type(card) ~= "table" or type(card.items) ~= "table" then return end
+    SeriesView.close()
+    restore = restore or {}
+    local view = {
+        plugin = plugin,
+        card = card,
+        ascending = restore.ascending ~= false,
+        view_mode = restore.view_mode or plugin.settings:get("view_mode", "grid"),
+    }
+    current = view
+    view.menu = LibraryGridMenu:new{
+        name = "preader_library_series",
+        title = card.title,
+        subtitle = subtitle(card),
+        item_table = buildEntries(view),
+        view_mode = view.view_mode,
         columns = plugin.settings:get("grid_columns", 3),
-        grid_rows = math.max(2, plugin.settings:get("grid_rows", 3) - 1),
-        list_rows = math.max(5, plugin.settings:get("list_rows", 7)),
-        top_banner_builder = buildHeroBanner,
-        is_borderless = true,
-        is_popout = false,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
-        covers_fullscreen = true,
-        close_callback = function()
-            UIManager:close(menu)
-            if type(on_close_refresh) == "function" then
-                on_close_refresh()
-            end
+        grid_rows = plugin.settings:get("grid_rows", 2),
+        list_rows = plugin.settings:get("list_rows", 7),
+        start_page = restore.page,
+        top_banner_builder = function(avail_w) return buildHeroBanner(view, avail_w) end,
+        on_covers_done = function() plugin.cover_cache:flushIndex() end,
+        on_closed = function()
+            if current == view then current = nil end
         end,
     }
-    UIManager:show(menu)
+    UIManager:show(view.menu)
 end
 
 return SeriesView

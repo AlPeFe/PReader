@@ -169,12 +169,22 @@ function ReaderPaging:getSpreadHalf()
     return self._spread_half or 1
 end
 
+-- Use the same (possibly cropped) dimensions as ReaderZooming:getZoom, so that we never turn halves of a page
+-- that isn't zoomed as a spread, or the other way around.
+function ReaderPaging:getEffectivePageDimensions(pageno)
+    local zooming = self.ui.zooming
+    if zooming and zooming.getEffectivePageDimensions then
+        return (zooming:getEffectivePageDimensions(pageno))
+    end
+    return self.ui.document:getNativePageDimensions(pageno)
+end
+
 function ReaderPaging:isWideSpreadPage(pageno, page_w, page_h)
     if not pageno or pageno < 1 or pageno > self.number_of_pages then
         return false
     end
     if not page_w or not page_h then
-        local dim = self.ui.document:getNativePageDimensions(pageno)
+        local dim = self:getEffectivePageDimensions(pageno)
         if not dim then return false end
         page_w, page_h = dim.w, dim.h
     end
@@ -186,7 +196,7 @@ function ReaderPaging:isPageDoubleSpread(pageno, page_w, page_h, screen_w, scree
         return false
     end
     if not page_w or not page_h then
-        local dim = self.ui.document:getNativePageDimensions(pageno)
+        local dim = self:getEffectivePageDimensions(pageno)
         if not dim then return false end
         page_w, page_h = dim.w, dim.h
     end
@@ -285,9 +295,12 @@ function ReaderPaging:getSpreadIndicatorText(pageno)
 end
 
 function ReaderPaging:setMangaSplitSpreads(enabled)
-    self.manga_split_spreads = enabled and true or false
-    self._spread_half = 1
-    self._full_spread_override_page = nil
+    enabled = enabled and true or false
+    if self.manga_split_spreads ~= enabled then
+        self.manga_split_spreads = enabled
+        self._spread_half = 1
+        self._full_spread_override_page = nil
+    end
     self:_updateSpreadAutoRotation(self.current_page)
     self.ui:handleEvent(Event:new("ReZoom"))
     UIManager:setDirty(self.view.dialog, "partial")
@@ -342,7 +355,9 @@ function ReaderPaging:onReadSettings(config)
         spread_mode = "split"
     end
     self.manga_spread_mode = spread_mode
-    self._spread_half = 1
+    -- Resume on the half of the spread we left on
+    self._spread_half = config:readSetting("manga_spread_half") == 2 and 2 or 1
+    self._keep_spread_half = true
     self._full_spread_override_page = nil
     self._spread_auto_rotated_from = nil
     self:_gotoPage(config:readSetting("last_page") or 1)
@@ -358,6 +373,8 @@ function ReaderPaging:onSaveSettings()
     self.ui.doc_settings:saveSetting("flipping_zoom_mode", self.flipping_zoom_mode)
     self.ui.doc_settings:saveSetting("flipping_scroll_mode", self.flipping_scroll_mode)
     self.ui.doc_settings:saveSetting("manga_spread_mode", self.manga_spread_mode)
+    -- NOTE: Settings are saved once more after the document has been closed, so don't query it here.
+    self.ui.doc_settings:saveSetting("manga_spread_half", self:getSpreadHalf())
 end
 
 function ReaderPaging:getLastProgress()

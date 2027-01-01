@@ -73,7 +73,9 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
     local preader_init_defaults = {
         color_rendering = true,
         kopt_page_scroll = 0,
+        -- genus 4 + type 2 = "page" (fit whole page). Without the type, it would default to "pagewidth".
         kopt_zoom_mode_genus = 4,
+        kopt_zoom_mode_type = 2,
         kopt_trim_page = 3,
         kopt_hw_dithering = 0,
         full_refresh_count = 10,
@@ -95,9 +97,40 @@ if G_reader_settings:hasNot("preader_defaults_applied") then
             G_reader_settings:saveSetting(k, v)
         end
     end
+    -- Brand new installs only (the one time migrations have never run): somebody bringing the settings of an
+    -- existing KOReader keeps their start screen and status bar.
+    if G_reader_settings:hasNot("last_migration_date") then
+        if G_reader_settings:hasNot("start_with") then
+            G_reader_settings:saveSetting("start_with", "library")
+        end
+        if G_reader_settings:hasNot("footer") then
+            -- One slim line: page, time and battery, next to a thin progress bar. Tapping it hides it.
+            -- onetime_migration.lua fills in the settings left out here with ReaderFooter's defaults.
+            G_reader_settings:saveSetting("footer", {
+                all_at_once = true,
+                hide_empty_generators = true,
+                page_progress = true,
+                time = true,
+                battery = true,
+                pages_left = false,
+                percentage = false,
+                book_time_to_read = false,
+                chapter_time_to_read = false,
+                toc_markers = false,
+                progress_style_thin = true,
+                items_separator = "dot",
+                text_font_size = 12,
+                container_height = 12,
+            })
+            if G_reader_settings:hasNot("reader_footer_mode") then
+                G_reader_settings:saveSetting("reader_footer_mode", 1) -- 0 would hide it
+            end
+        end
+    end
     G_reader_settings:saveSetting("preader_defaults_applied", true)
     G_reader_settings:saveSetting("preader_v2_defaults_applied", true)
     G_reader_settings:saveSetting("preader_v3_defaults_applied", true)
+    G_reader_settings:saveSetting("preader_v4_defaults_applied", true)
 else
     if G_reader_settings:hasNot("preader_v2_defaults_applied") then
         local preader_v2_defaults = {
@@ -124,6 +157,15 @@ else
             end
         end
         G_reader_settings:saveSetting("preader_v3_defaults_applied", true)
+    end
+    if G_reader_settings:hasNot("preader_v4_defaults_applied") then
+        -- Older PReader versions only set the zoom genus, which ended up as fit-width instead of fit-page.
+        local zoom_type = G_reader_settings:readSetting("kopt_zoom_mode_type")
+        if G_reader_settings:readSetting("kopt_zoom_mode_genus") == 4
+                and (zoom_type == nil or zoom_type == 1) then
+            G_reader_settings:saveSetting("kopt_zoom_mode_type", 2)
+        end
+        G_reader_settings:saveSetting("preader_v4_defaults_applied", true)
     end
 end
 
@@ -344,8 +386,25 @@ else
 
     local QuickStart = require("ui/quickstart")
     if not QuickStart:isShown() then
+        local open_library_next = start_with == "library"
         start_with = "last"
         last_file = QuickStart:getQuickStart()
+        if open_library_next then
+            -- Closing the guide leads to the start screen, instead of the folder the guide is in.
+            local FileManager = require("apps/filemanager/filemanager")
+            local showFiles = FileManager.showFiles
+            FileManager.showFiles = function(this, path, focused_file, ...)
+                FileManager.showFiles = showFiles
+                if focused_file and focused_file == require("ffi/util").realpath(last_file) then
+                    path = G_reader_settings:readSetting("home_dir") or Device.home_dir or path
+                    focused_file = nil
+                end
+                showFiles(this, path, focused_file, ...)
+                if FileManager.instance and FileManager.instance.library then
+                    FileManager.instance.library:onOpenVisualLibrary()
+                end
+            end
+        end
     end
 
     if start_with == "last" and last_file and lfs.attributes(last_file, "mode") ~= "file" then

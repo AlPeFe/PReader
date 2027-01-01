@@ -3,6 +3,8 @@
 -- Stored in <settingsDir>/komga_cache.lua, loaded strictly via sandboxed loadfile("t", {}).
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
+local L10n = require("common/l10n")
+
 local CacheStore = {}
 CacheStore.__index = CacheStore
 
@@ -13,29 +15,33 @@ local function emptyState()
         version = CURRENT_VERSION,
         libraries = {},      -- [id] = { id, name }
         series = {},         -- [id] = { id, libraryId, title, readingDirection, booksCount, ... }
-        books = {},          -- [id] = { id, seriesId, libraryId, seriesTitle, name, title, number, sort, extension, mediaType, pagesCount, completed, inProgress, page, readDate, last_read_at, local_path, next_id, next_checked }
+        books = {},          -- [id] = { id, seriesId, libraryId, seriesTitle, name, title, number, sort, extension, mediaType, pagesCount, completed, inProgress, page, readDate, last_read_at, progress_at, local_path, next_id, next_checked }
         path_to_book = {},   -- [local_path] = book_id
         dirty_progress = {}, -- [book_id] = { book_id, page, total_pages, completed, updated_at }
         download_queue = {}, -- array of serialized queue items
         subscriptions = {},  -- [series_id] = { series_id, title, subscribed_at, last_synced_at }
+        feeds = {},          -- [name] = { ids = { ... }, updated_at } (last server suggestions, e.g. "on_deck")
     }
 end
 
--- Parse ISO-8601 timestamp ("2026-01-02T12:00:00Z") into a comparable numeric epoch (best-effort, pure Lua).
+-- Parse ISO-8601 timestamp ("2026-01-02T12:00:00Z") into a comparable numeric epoch (UTC, pure Lua).
 local function parseIsoTimestamp(iso)
     if type(iso) ~= "string" or #iso < 19 then return 0 end
     local y, mo, d, h, mi, s = iso:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)[T ](%d%d):(%d%d):(%d%d)")
     if not y then return 0 end
-    local ok, ts = pcall(os.time, {
-        year = tonumber(y),
-        month = tonumber(mo),
-        day = tonumber(d),
-        hour = tonumber(h),
-        min = tonumber(mi),
-        sec = tonumber(s),
-    })
-    return (ok and type(ts) == "number") and ts or 0
+    -- Komga timestamps are UTC while os.time() reads local time: count civil days instead.
+    local year, month, day = tonumber(y), tonumber(mo), tonumber(d)
+    if month < 1 or month > 12 or day < 1 or day > 31 then return 0 end
+    if month <= 2 then year = year - 1 end
+    local era = math.floor(year / 400)
+    local yoe = year - era * 400
+    local doy = math.floor((153 * (month + (month > 2 and -3 or 9)) + 2) / 5) + day - 1
+    local doe = yoe * 365 + math.floor(yoe / 4) - math.floor(yoe / 100) + doy
+    local days = era * 146097 + doe - 719468
+    return days * 86400 + tonumber(h) * 3600 + tonumber(mi) * 60 + tonumber(s)
 end
+
+CacheStore.parseTimestamp = parseIsoTimestamp
 
 local function isRegularFile(path)
     if type(path) ~= "string" or path == "" then return false end
@@ -142,6 +148,17 @@ function CacheStore.open(opts)
     return self
 end
 
+-- One store for the whole session. FileManager and ReaderUI each build their own plugin instance;
+-- two independent copies of the same file would overwrite each other's downloads and progress.
+local shared_store = nil
+
+function CacheStore.shared()
+    if not shared_store then
+        shared_store = CacheStore.open()
+    end
+    return shared_store
+end
+
 function CacheStore:load()
     local loaded = self.path and safeLoadTable(self.path) or nil
     local base = emptyState()
@@ -153,6 +170,7 @@ function CacheStore:load()
         if type(loaded.dirty_progress) == "table" then base.dirty_progress = loaded.dirty_progress end
         if type(loaded.download_queue) == "table" then base.download_queue = loaded.download_queue end
         if type(loaded.subscriptions) == "table" then base.subscriptions = loaded.subscriptions end
+        if type(loaded.feeds) == "table" then base.feeds = loaded.feeds end
     end
     self.data = base
     self.dirty = false
@@ -229,7 +247,7 @@ function CacheStore:recordSeries(s)
     self.data.series[s.id] = {
         id = s.id,
         libraryId = (s.libraryId ~= nil and s.libraryId ~= "") and s.libraryId or (prev.libraryId or ""),
-        title = (s.title ~= nil and s.title ~= "") and s.title or (prev.title or "Untitled"),
+        title = (s.title ~= nil and s.title ~= "") and s.title or (prev.title or L10n.t("Untitled")),
         summary = (s.summary ~= nil and s.summary ~= "") and s.summary or (prev.summary or ""),
         status = (s.status ~= nil and s.status ~= "") and s.status or (prev.status or ""),
         readingDirection = (s.readingDirection ~= nil and s.readingDirection ~= "") and s.readingDirection or (prev.readingDirection or ""),
@@ -275,6 +293,26 @@ function CacheStore:recordBook(b)
     local incoming_ts = tonumber(b.last_read_at) or 0
     local last_read_at = math.max(prev_ts, incoming_ts, parsed_read_ts)
 
+    -- Progress made on this device and not yet uploaded wins over an older server listing.
+    local unsynced = self.data.dirty_progress[b.id]
+    if unsynced and parsed_read_ts > (tonumber(unsynced.updated_at) or 0) then
+        self.data.dirty_progress[b.id] = nil
+        unsynced = nil
+    end
+    -- Same rule once uploaded: a listing whose own date is older than what was read here is stale.
+    -- Without a date the server means "unread", which is accepted.
+    local own_date = type(b.readProgress) == "table" and b.readProgress.readDate or b.readDate
+    local own_ts = type(own_date) == "string" and own_date ~= "" and parseIsoTimestamp(own_date) or 0
+    local stale = own_ts > 0 and (tonumber(prev.progress_at) or 0) > own_ts
+    if (unsynced or stale) and b ~= prev then
+        local merged = {}
+        for k, v in pairs(b) do merged[k] = v end
+        merged.completed = prev.completed == true
+        merged.inProgress = prev.inProgress == true
+        merged.page = prev.page
+        b = merged
+    end
+
     local entry = {
         id = b.id,
         seriesId = (b.seriesId ~= nil and b.seriesId ~= "") and b.seriesId or (prev.seriesId or ""),
@@ -292,6 +330,8 @@ function CacheStore:recordBook(b)
         page = tonumber(b.page) or prev.page or 0,
         readDate = read_date,
         last_read_at = last_read_at,
+        progress_at = tonumber(prev.progress_at),
+        sizeBytes = tonumber(b.sizeBytes) or prev.sizeBytes,
         lastModified = (b.lastModified ~= nil and b.lastModified ~= "") and b.lastModified or (prev.lastModified or ""),
         oneshot = b.oneshot == true or prev.oneshot == true,
         local_path = b.local_path or prev.local_path,
@@ -427,8 +467,10 @@ function CacheStore:updateBookProgress(book_id, page, completed, read_at)
     entry.page = tonumber(page) or 0
     entry.completed = completed == true
     entry.inProgress = (not entry.completed) and entry.page > 0
+    local when = tonumber(read_at) or os.time()
+    entry.progress_at = when
     if entry.page > 0 or entry.completed then
-        entry.last_read_at = tonumber(read_at) or os.time()
+        entry.last_read_at = when
     end
     self.dirty = true
 end
@@ -558,13 +600,13 @@ function CacheStore:getDownloadedSeries()
     local by_series = {}
     for _, b in pairs(self.data.books) do
         if type(b.local_path) == "string" and isRegularFile(b.local_path) then
-            local sid = (b.seriesId and b.seriesId ~= "") and b.seriesId or ("local_" .. (b.seriesTitle or "Unknown"))
+            local sid = (b.seriesId and b.seriesId ~= "") and b.seriesId or ("local_" .. (b.seriesTitle or ""))
             local group = by_series[sid]
             if not group then
                 local cached_s = self.data.series[sid]
                 group = {
                     id = sid,
-                    title = (cached_s and cached_s.title) or (b.seriesTitle ~= "" and b.seriesTitle) or "Downloaded Manga",
+                    title = (cached_s and cached_s.title) or (b.seriesTitle ~= "" and b.seriesTitle) or L10n.t("Downloaded manga"),
                     libraryId = (cached_s and cached_s.libraryId) or b.libraryId or "",
                     readingDirection = (cached_s and cached_s.readingDirection) or "",
                     booksCount = (cached_s and cached_s.booksCount) or 0,
@@ -608,6 +650,17 @@ function CacheStore:countDownloadedInSeries(series_id)
     return count
 end
 
+-- Downloaded chapters per series in a single pass (one disk check per downloaded file), for lists.
+function CacheStore:getDownloadedCounts()
+    local counts = {}
+    for _, b in pairs(self.data.books) do
+        if type(b.local_path) == "string" and b.seriesId and b.seriesId ~= "" and isRegularFile(b.local_path) then
+            counts[b.seriesId] = (counts[b.seriesId] or 0) + 1
+        end
+    end
+    return counts
+end
+
 -- Offline dirty progress sync queue
 function CacheStore:enqueueDirtyProgress(book_id, page, total_pages, completed)
     if type(book_id) ~= "string" or book_id == "" then return end
@@ -631,6 +684,10 @@ function CacheStore:getDirtyProgress()
     return list
 end
 
+function CacheStore:getDirtyProgressFor(book_id)
+    return book_id and self.data.dirty_progress[book_id] or nil
+end
+
 function CacheStore:dirtyProgressCount()
     local n = 0
     for _ in pairs(self.data.dirty_progress) do n = n + 1 end
@@ -642,6 +699,28 @@ function CacheStore:clearDirtyProgress(book_id)
         self.data.dirty_progress[book_id] = nil
         self.dirty = true
     end
+end
+
+-- Server suggestions ("in_progress", "on_deck") remembered so the hub can draw them without network.
+function CacheStore:recordFeed(name, books)
+    local ids = {}
+    for i, b in ipairs(books or {}) do
+        if i > 20 then break end
+        self:recordBook(b)
+        ids[#ids + 1] = b.id
+    end
+    self.data.feeds[name] = { ids = ids, updated_at = os.time() }
+    self.dirty = true
+end
+
+function CacheStore:getFeedBooks(name)
+    local out = {}
+    local feed = self.data.feeds[name]
+    for _, id in ipairs(type(feed) == "table" and type(feed.ids) == "table" and feed.ids or {}) do
+        local b = self.data.books[id]
+        if b then out[#out + 1] = b end
+    end
+    return out
 end
 
 -- Persistent Download Queue state
@@ -667,6 +746,7 @@ function CacheStore:clearMetadata()
     end
     self.data.libraries = {}
     self.data.series = {}
+    self.data.feeds = {}
     self.data.books = kept_books
     self.data.path_to_book = kept_paths
     self.dirty = true

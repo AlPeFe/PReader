@@ -437,8 +437,8 @@ run_test("shouldForceFullRefresh: all Kaleido 3 ghost-busting transitions", func
     assert_eq(reason, "color_enter", "B&W -> Color reason is color_enter")
 
     flash, reason = KaleidoManga.shouldForceFullRefresh(color_pg, color_pg)
-    assert_eq(flash, true, "Color -> Color MUST flash")
-    assert_eq(reason, "color_enter", "Color -> Color reason is color_enter")
+    assert_eq(flash, false, "Color -> Color is left to full_refresh_count")
+    assert_eq(reason, nil, "Color -> Color reason is nil")
 
     flash, reason = KaleidoManga.shouldForceFullRefresh(color_pg, bw_light)
     assert_eq(flash, true, "Color -> B&W MUST flash")
@@ -1448,7 +1448,551 @@ run_test("ReaderManga: Webtoon <-> Manga Mode toggle/restore & onReaderReady aut
 end)
 
 --------------------------------------------------------------------------------
--- 11. LuaJIT syntax & bytecode (`luajit -bl`) check on all owned Lua files
+-- 11. Regression tests for the Clara Colour review (P0/P1/P2)
+--------------------------------------------------------------------------------
+
+-- Run fn with some package.loaded entries & globals replaced, and restore everything afterwards.
+local function with_stubs(mods, globals, fn)
+    local saved_mods, saved_globals = {}, {}
+    for name, mod in pairs(mods) do
+        saved_mods[name] = package.loaded[name] or false
+        package.loaded[name] = mod or nil -- false: force a fresh require
+    end
+    for name, value in pairs(globals) do
+        saved_globals[name] = _G[name] or false
+        _G[name] = value
+    end
+    local ok, err = pcall(fn)
+    for name, mod in pairs(saved_mods) do package.loaded[name] = mod or nil end
+    for name, value in pairs(saved_globals) do _G[name] = value or nil end
+    if not ok then error(err, 0) end
+end
+
+local function make_settings(store)
+    return {
+        store = store,
+        readSetting = function(_, k) return store[k] end,
+        saveSetting = function(_, k, v) store[k] = v end,
+        delSetting = function(_, k) store[k] = nil end,
+        has = function(_, k) return store[k] ~= nil end,
+        hasNot = function(_, k) return store[k] == nil end,
+        isTrue = function(_, k) return store[k] == true end,
+        nilOrTrue = function(_, k) return store[k] ~= false end,
+    }
+end
+
+local StubGeom = {}
+StubGeom.__index = StubGeom
+StubGeom.__tostring = function(o) return o.w .. "x" .. o.h .. "+" .. o.x .. "+" .. o.y end
+function StubGeom:new(o)
+    o = o or {}
+    o.x, o.y, o.w, o.h = o.x or 0, o.y or 0, o.w or 0, o.h or 0
+    return setmetatable(o, StubGeom)
+end
+function StubGeom:copy() return StubGeom:new{ x = self.x, y = self.y, w = self.w, h = self.h } end
+function StubGeom:transformByScale(z)
+    self.x, self.y = math.floor(self.x * z + 0.001), math.floor(self.y * z + 0.001)
+    self.w, self.h = math.ceil(self.w * z - 0.001), math.ceil(self.h * z - 0.001)
+end
+
+local StubContainer = {
+    extend = function(_, cls)
+        cls.__index = cls
+        function cls:new(o)
+            o = setmetatable(o or {}, cls)
+            if o.init then o:init() end
+            return o
+        end
+        return cls
+    end,
+}
+
+local nop = function() end
+local stub_logger = { dbg = nop, info = nop, warn = nop, err = nop }
+local stub_event = { new = function(_, name, ...) return { name = name, args = { ... } } end }
+local passthrough = function(s) return s end
+
+local function read_file(rel)
+    local f = assert(io.open(preader_root .. "/" .. rel, "r"))
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+run_test("shouldForceFullRefresh: color -> color never flashes, even when leaving a dark color page", function()
+    local dark_color = { is_colored = true, dark_ratio = 0.8 }
+    local light_color = { is_colored = true, dark_ratio = 0.05 }
+    assert_eq(KaleidoManga.shouldForceFullRefresh(light_color, light_color), false, "Color -> Color")
+    assert_eq(KaleidoManga.shouldForceFullRefresh(dark_color, light_color), false, "Dark color -> Light color")
+end)
+
+run_test("analyzeBlitBuffer: yellowed/sepia paper is B&W, art printed on it is still color", function()
+    -- paper, then ink on that paper
+    local papers = {
+        { { 240, 230, 205 }, { 38, 33, 26 } },
+        { { 248, 240, 222 }, { 12, 12, 12 } },
+        { { 225, 205, 165 }, { 60, 45, 28 } },
+    }
+    local function page(paper, ink, is_bgr)
+        local bb = MockBB.new(160, 200, MockBB.TYPE_BBRGB32)
+        for y = 0, 199 do
+            for x = 0, 159 do
+                local n = (x * 7 + y * 13) % 7 - 3 -- a bit of scanner noise
+                bb:setPixelRGB(x, y, math.min(255, paper[1] + n), paper[2] + n, paper[3] - n, is_bgr)
+            end
+        end
+        for y = 20, 180 do -- ink lines, neutral gray and paper-tinted gray screentones
+            for x = 20, 24 do bb:setPixelRGB(x, y, ink[1], ink[2], ink[3], is_bgr) end
+            for x = 40, 60 do bb:setPixelRGB(x, y, 170, 170, 170, is_bgr) end
+            for x = 70, 90 do
+                bb:setPixelRGB(x, y, math.floor(paper[1] / 2), math.floor(paper[2] / 2), math.floor(paper[3] / 2), is_bgr)
+            end
+        end
+        return bb
+    end
+    for i, p in ipairs(papers) do
+        for _, is_bgr in ipairs({ false, true }) do
+            local bb = page(p[1], p[2], is_bgr)
+            local meta = KaleidoManga.analyzeBlitBuffer(bb, { is_bgr = is_bgr })
+            assert_eq(meta.is_colored, false, "Yellowed paper " .. i .. " is B&W, ratio " .. meta.color_ratio)
+
+            -- Small panels of actual color
+            for name, c in pairs({ red = { 200, 50, 45 }, blue = { 70, 110, 190 }, green = { 90, 160, 80 }, skin = { 250, 190, 150 } }) do
+                local art = page(p[1], p[2], is_bgr)
+                for y = 100, 110 do
+                    for x = 100, 115 do art:setPixelRGB(x, y, c[1], c[2], c[3], is_bgr) end
+                end
+                assert_eq(KaleidoManga.analyzeBlitBuffer(art, { is_bgr = is_bgr }).is_colored, true,
+                    name .. " panel on yellowed paper " .. i)
+            end
+        end
+    end
+
+    -- White scanner border around a yellowed page
+    local bordered = page(papers[1][1], papers[1][2], false)
+    for y = 0, 199 do
+        for x = 0, 159 do
+            if x < 10 or x > 149 or y < 8 then bordered:setPixelRGB(x, y, 255, 255, 255, false) end
+        end
+    end
+    assert_eq(KaleidoManga.analyzeBlitBuffer(bordered).is_colored, false, "White border doesn't hide the paper tint")
+
+    -- Vivid, cold or plain colored backgrounds are not paper
+    for name, c in pairs({ yellow = { 250, 220, 90 }, sky = { 190, 215, 245 }, pink = { 250, 205, 220 } }) do
+        local flat = MockBB.new(64, 64, MockBB.TYPE_BBRGB32)
+        flat:fillRGB(c[1], c[2], c[3], false)
+        assert_eq(KaleidoManga.analyzeBlitBuffer(flat).is_colored, true, name .. " background is color")
+    end
+
+    -- Pure-Lua table fallback
+    local data = {}
+    for i = 0, 40 * 40 - 1 do
+        data[i * 4 + 1], data[i * 4 + 2], data[i * 4 + 3], data[i * 4 + 4] = 240, 230, 205, 255
+    end
+    local lua_bb = { w = 40, h = 40, stride = 160, fmt = MockBB.TYPE_BBRGB32, data = data }
+    assert_eq(KaleidoManga.analyzeBlitBuffer(lua_bb).is_colored, false, "Table fallback handles paper tint")
+end)
+
+run_test("getSpreadSplitZoom: the two halves always cover the whole spread", function()
+    local view_w = 1072
+    for _, view_h in ipairs({ 1448, 1410 }) do
+        for ratio = 1.16, 3.2, 0.04 do
+            local page_w, page_h = 1400 * ratio, 1400
+            local zoom = KaleidoManga.getSpreadSplitZoom(page_w, page_h, view_w, view_h)
+            local w = math.ceil(page_w * zoom - 0.001)
+            local x1 = KaleidoManga.getSpreadHalfOffsetX(0, w, view_w, 1, false)
+            local x2 = KaleidoManga.getSpreadHalfOffsetX(0, w, view_w, 2, false)
+            assert_eq(x1, 0, "First half starts at the left edge")
+            assert_true(x2 <= x1 + view_w, string.format("%d px missing in the center at ratio %.2f", x2 - view_w, ratio))
+            assert_eq(x2 + view_w, w, "Second half ends at the right edge")
+            assert_true(page_h * zoom <= view_h + 0.001, "Height must fit")
+        end
+    end
+    assert_eq(KaleidoManga.getSpreadSplitZoom(2000, 1448, 1072, 1448), 1, "Regular spreads keep the full height")
+end)
+
+run_test("ReaderZooming & ReaderPaging agree on what is a spread, with and without smart crop", function()
+    local store = {}
+    local screen = { scaleBySize = function(_, v) return v end, getSize = function() return { w = 1072, h = 1448 } end }
+    with_stubs({
+        ["device"] = setmetatable({ screen = screen, input = { group = {} } },
+            { __index = function() return function() return false end end }),
+        ["document/doccache"] = { willAccept = function() return true end },
+        ["ui/bidi"] = { mirroredUILayout = function() return false end }, ["ui/event"] = stub_event, ["ui/geometry"] = StubGeom, ["ui/gesturerange"] = {},
+        ["ui/widget/infomessage"] = {}, ["ui/widget/spinwidget"] = {}, ["ui/uimanager"] = { setDirty = nop },
+        ["ui/widget/container/inputcontainer"] = StubContainer, ["optmath"] = {}, ["util"] = {},
+        ["ui/time"] = { s = passthrough, ms = passthrough }, ["logger"] = stub_logger, ["gettext"] = passthrough,
+        ["ffi/util"] = { template = passthrough },
+        ["apps/reader/modules/readerzooming"] = false, ["apps/reader/modules/readerpaging"] = false,
+    }, { G_reader_settings = make_settings(store), G_defaults = { readSetting = function() return 10 end } }, function()
+        local ReaderZooming = require("apps/reader/modules/readerzooming")
+        local ReaderPaging = require("apps/reader/modules/readerpaging")
+        -- 1: only a spread uncropped, 2: only a spread once cropped, 3: very wide spread
+        local native = { { w = 1200, h = 1000 }, { w = 1100, h = 1000 }, { w = 2400, h = 1000 } }
+        local cropped = { { w = 1000, h = 960 }, { w = 1080, h = 800 }, { w = 2300, h = 900 } }
+        local ui = {
+            handleEvent = nop,
+            document = {
+                info = { number_of_pages = 3 },
+                configurable = { trim_page = 3, text_wrap = 0, writing_direction = 1 },
+                getNativePageDimensions = function(_, p) return native[p] end,
+                getUsedBBoxDimensions = function(_, p) return cropped[p] end,
+                getSmartCropBBox = nop,
+            },
+        }
+        local view = { page_scroll = false, zoom_mode = "page", dimen = { w = 1072, h = 1448 }, dialog = {},
+            onBBoxUpdate = function(self, bbox) self.use_bbox = bbox and true or false end }
+        ui.view = view
+        ui.zooming = ReaderZooming:new{ ui = ui, view = view, zoom_mode = "page", dimen = { w = 1072, h = 1448 } }
+        ui.paging = ReaderPaging:new{ ui = ui, view = view, zoom_mode = "page",
+            manga_split_spreads = true, manga_spread_mode = "split" }
+        for _, crop in ipairs({ false, true }) do
+            store.preader_smart_margin_crop = crop
+            for p = 1, 3 do
+                local dims = crop and cropped[p] or native[p]
+                local is_spread = ui.paging:isActiveSpreadSplit(p)
+                assert_eq(is_spread, KaleidoManga.isWideSpreadPage(dims.w, dims.h), "Spread detection of page " .. p)
+                local zoom = ui.zooming:getZoom(p)
+                local fit = math.min(1072 / dims.w, 1448 / dims.h)
+                local expected = is_spread and KaleidoManga.getSpreadSplitZoom(dims.w, dims.h, 1072, 1448) or fit
+                assert_eq(zoom, expected, "Zoom of page " .. p .. " must match the spread detection")
+                assert_true(not is_spread or dims.w * zoom <= 2 * 1072 + 0.001, "Halves of page " .. p .. " must meet")
+            end
+        end
+
+        -- Reopening resumes on the same half
+        local cfg = make_settings({})
+        ui.doc_settings = cfg
+        view.footer = { percent_finished = 0.5, onUpdateFooter = nop }
+        ui.handleEvent = function(_, ev)
+            if ev.name == "PageUpdate" then ui.paging.current_page = ev.args[1] end
+        end
+        store.preader_smart_margin_crop = false
+        store.manga_split_spreads = true
+        ui.paging.current_page = 3
+        ui.paging._spread_half = 2
+        -- ReaderUI:onClose saves settings again once the document is closed
+        local open_document = ui.document
+        ui.document = nil
+        ui.paging:onSaveSettings()
+        ui.document = open_document
+        ui.paging.current_page, ui.paging._spread_half = 0, 1
+        ui.paging:onReadSettings(cfg)
+        assert_eq(ui.paging.current_page, 3, "Resumes on the last page")
+        assert_eq(ui.paging:getSpreadHalf(), 2, "Resumes on the second half")
+        ui.paging:setMangaSplitSpreads(true)
+        assert_eq(ui.paging:getSpreadHalf(), 2, "Enabling an already enabled split keeps the half")
+        ui.paging:_gotoPage(1)
+        assert_eq(ui.paging:getSpreadHalf(), 1, "Going to another page starts on the first half")
+    end)
+end)
+
+run_test("Document: integer draw_new, tile key, covers, inverted drawing & stale metadata", function()
+    local store = {}
+    local cache = {}
+    with_stubs({
+        ["cacheitem"] = StubContainer.extend(nil, {}), ["configurable"] = StubContainer.extend(nil, {}),
+        ["document/tilecacheitem"] = StubContainer.extend(nil, {}),
+        ["document/doccache"] = {
+            check = function(_, k) return cache[k] end,
+            insert = function(_, k, v) cache[k] = v end,
+            willAccept = function() return true end,
+        },
+        ["ffi/drawcontext"] = { new = function()
+            return { setRotate = nop, setZoom = nop, setBackgroundCleanup = nop, setOffset = nop }
+        end },
+        ["document/canvascontext"] = { is_bgr = false, enableCPUCores = nop },
+        ["ui/geometry"] = StubGeom, ["optmath"] = {}, ["libs/libkoreader-lfs"] = {}, ["logger"] = stub_logger,
+        ["document/document"] = false,
+    }, { G_reader_settings = make_settings(store) }, function()
+        local Document = require("document/document")
+        local DocCache = package.loaded["document/doccache"]
+        local renders = {}
+        local page = { getSize = function() return 100, 1000 end, close = nop,
+            draw_new = function(_, _, w, h, x, y)
+                table.insert(renders, { w = w, h = h, x = x, y = y })
+                local bb = MockBB.new(w, h, MockBB.TYPE_BBRGB32)
+                bb:fillRGB(128, 128, 128, false)
+                return bb
+            end }
+        local doc = Document:extend{ file = "a.cbz", mod_time = 1, render_mode = 0, render_color = true,
+            configurable = {}, info = { has_pages = true }, _document = { openPage = function() return page end } }
+
+        -- P0-1: only integers may reach MuPDF
+        DocCache.willAccept = function() return false end
+        for i = 1, 20 do
+            local rect = StubGeom:new{ x = 0, y = i * 7.37, w = 100, h = 40 + i * 0.63 }
+            local tile = doc:renderPage(1, rect, 1, 0, 1.0, 1.0)
+            local r = renders[#renders]
+            for k, v in pairs(r) do assert_eq(v, math.floor(v), k .. " must be an integer") end
+            assert_eq(tile.bb.h, math.floor(rect.h), "Buffer height matches what MuPDF was asked to draw")
+            assert_eq(tile.excerpt.y, rect.y, "Excerpt starts where the caller asked")
+            assert_true(tile.excerpt ~= rect, "Excerpt must not alias the caller's rect")
+        end
+        doc:renderPage(1, StubGeom:new{ x = 0, y = 0, w = 100, h = 0.4 }, 1, 0, 1.0, 1.0)
+        assert_eq(renders[#renders].h, 1, "At least one row")
+        DocCache.willAccept = function() return true end
+
+        -- Every display setting is part of the tile key
+        local rect = StubGeom:new{ x = 0, y = 0, w = 100, h = 100, scaled_rect = StubGeom:new{ w = 50, h = 50 } }
+        local seen, seen_part = {}, {}
+        for _, change in ipairs({
+            {}, { "preader_kaleido_smart_mode", false }, { "preader_kaleido_compact_bw", false },
+            { "preader_kaleido_derainbow_mode", "strong" }, { "preader_manga_contrast_preset", "deep_ink" },
+            { "preader_kaleido_saturation_boost", 1.4 },
+        }) do
+            if change[1] then store[change[1]] = change[2] end
+            local hash = doc:getFullPageHash(1, 1, 0, 1.0, 1.0)
+            local part = doc:getPagePartHash(1, 1, 0, 1.0, 1.0, rect)
+            assert_eq(seen[hash], nil, tostring(change[1]) .. " must change the page hash")
+            assert_eq(seen_part[part], nil, tostring(change[1]) .. " must change the page part hash")
+            seen[hash], seen_part[part] = true, true
+            if change[1] then store[change[1]] = nil end
+        end
+
+        -- Covers bypass the reading pipeline, and don't share tiles with it
+        local reading = doc:renderPage(1, nil, 1, 0, 1.0, 1.0, true)
+        local cover = doc:renderPage(1, nil, 1, 0, 1.0, 1.0, false)
+        assert_eq(reading.bb:getType(), MockBB.TYPE_BB8, "Hinted page is compacted")
+        assert_eq(cover.bb:getType(), MockBB.TYPE_BBRGB32, "Cover is left alone")
+        assert_eq(cover.preader_meta, nil, "Cover isn't analyzed")
+        assert_eq(doc:renderPage(1, StubGeom:new{ w = 100, h = 100 }, 1, 0, 1.0, 1.0), reading, "Drawing uses the hinted tile")
+
+        -- P0-2: BB_invert_blit_from exits on mismatched types
+        local calls
+        local function target(bb_type)
+            calls = {}
+            return {
+                getType = function() return bb_type end,
+                invertblitFrom = function(_, src)
+                    assert_eq(src:getType(), bb_type, "invertblitFrom would exit(1)")
+                    table.insert(calls, "invertblitFrom")
+                end,
+                blitFrom = function(_, _, x, y, ox, oy, w, h)
+                    table.insert(calls, table.concat({ "blitFrom", x, y, ox, oy, w, h }, " "))
+                end,
+                invertRect = function(_, x, y, w, h)
+                    table.insert(calls, table.concat({ "invertRect", x, y, w, h }, " "))
+                end,
+            }
+        end
+        local visible = StubGeom:new{ x = 3, y = 5, w = 60, h = 70 }
+        doc:drawPageInverted(target(MockBB.TYPE_BBRGB32), 1, 2, visible, 1, 1, 0, 1.0, 1.0)
+        assert_eq(table.concat(calls, "; "), "blitFrom 1 2 3 5 60 70; invertRect 1 2 60 70", "Mismatched types")
+        doc:drawPageInverted(target(MockBB.TYPE_BB8), 1, 2, visible, 1, 1, 0, 1.0, 1.0)
+        assert_eq(table.concat(calls, "; "), "invertblitFrom", "Matching types")
+
+        assert_true(doc:getLastDrawnKaleidoMeta() ~= nil, "Metadata of the drawn page")
+        doc:clearLastDrawnKaleidoMeta()
+        assert_eq(doc:getLastDrawnKaleidoMeta(), nil, "Metadata cleared for reflowed pages")
+    end)
+end)
+
+run_test("ReaderManga: restores reading order & spread split, no unpainted strip when reopening a webtoon", function()
+    with_stubs({
+        ["device"] = {}, ["dispatcher"] = { registerAction = nop }, ["ui/event"] = stub_event,
+        ["ui/widget/container/inputcontainer"] = StubContainer, ["ui/widget/notification"] = { notify = nop },
+        ["ui/uimanager"] = { setDirty = nop }, ["gettext"] = passthrough, ["ffi/util"] = { template = passthrough },
+        ["apps/reader/modules/readermanga"] = false,
+    }, { G_reader_settings = make_settings({ manga_split_spreads = false }) }, function()
+        local ReaderManga = require("apps/reader/modules/readermanga")
+        local function open(cfg, split, rtl)
+            local events = {}
+            local view = { page_gap = { height = 15 }, zoom_mode = "page", page_scroll = false, inverse_reading_order = rtl }
+            local paging = { manga_split_spreads = split,
+                setMangaSplitSpreads = function(self, v) self.manga_split_spreads = v end }
+            local rm = ReaderManga:new{ view = view, document = { configurable = {} }, ui = {
+                paging = paging, doc_settings = cfg,
+                handleEvent = function(_, ev)
+                    table.insert(events, ev.name .. ":" .. view.page_gap.height)
+                    if ev.name == "ToggleReadingOrder" then view.inverse_reading_order = ev.args[1] end
+                    if ev.name == "SetScrollMode" then view.page_scroll = ev.args[1] end
+                end } }
+            rm:onReadSettings(cfg)
+            paging.manga_split_spreads = split
+            return rm, view, paging, events
+        end
+
+        for _, split in ipairs({ true, false }) do
+            local cfg = make_settings({})
+            local rm, view, paging = open(cfg, split, false)
+            rm:setMangaMode(true)
+            rm:setMangaMode(true) -- must not overwrite what we remembered
+            rm:setWebtoonMode(true)
+            assert_eq(view.inverse_reading_order, false, "Webtoon Mode isn't mirrored")
+            rm:setWebtoonMode(false)
+            assert_eq(view.inverse_reading_order, true, "Reading order of Manga Mode restored")
+            assert_eq(cfg.store.inverse_reading_order, true, "Reading order of Manga Mode saved")
+            rm:onSaveSettings()
+            rm, view, paging = open(cfg, true, true) -- reopen the book
+            rm:setMangaMode(false)
+            assert_eq(paging.manga_split_spreads, split, "Spread split from before Manga Mode restored")
+            assert_eq(cfg.store.manga_split_spreads, split, "Spread split from before Manga Mode saved")
+            assert_eq(cfg.store.manga_prev_state, nil, "Previous state forgotten")
+        end
+
+        -- RTL reader without Manga Mode
+        local rm, view = open(make_settings({}), false, true)
+        rm:setWebtoonMode(true)
+        rm:setWebtoonMode(false)
+        assert_eq(view.inverse_reading_order, true, "Plain RTL reading order restored")
+
+        local wt, _, _, events = open(make_settings({ webtoon_mode = true }), false, false)
+        wt:onReaderReady()
+        assert_eq(events[#events], "InitScrollPageStates:0", "Page states recomputed with a 0px gap")
+    end)
+end)
+
+run_test("reader.lua: fit-page zoom defaults & v4 migration", function()
+    local src = read_file("reader.lua")
+    local s = assert(src:find('if G_reader_settings:hasNot("preader_defaults_applied") then', 1, true))
+    local e = assert(src:find("\nlocal device_id", s, true))
+    local chunk = assert(loadstring(src:sub(s, e)))
+    local function boot(store)
+        with_stubs({}, { G_reader_settings = make_settings(store) }, chunk)
+        return store
+    end
+    local function existing(genus, ztype)
+        return boot({ preader_defaults_applied = true, kopt_zoom_mode_genus = genus, kopt_zoom_mode_type = ztype })
+    end
+    local fresh = boot({})
+    assert_eq(fresh.kopt_zoom_mode_genus, 4, "First boot genus")
+    assert_eq(fresh.kopt_zoom_mode_type, 2, "First boot type")
+    assert_eq(fresh.preader_v4_defaults_applied, true, "First boot doesn't need the migration")
+    assert_eq(existing(4, nil).kopt_zoom_mode_type, 2, "Unset type migrated")
+    assert_eq(existing(4, 1).kopt_zoom_mode_type, 2, "Fit-width type migrated")
+    assert_eq(existing(4, 0).kopt_zoom_mode_type, 0, "Fit-height is a user choice")
+    assert_eq(existing(3, 1).kopt_zoom_mode_type, 1, "Fit-content-width is a user choice")
+    local later = existing(4, 1)
+    later.kopt_zoom_mode_type = 1
+    assert_eq(boot(later).kopt_zoom_mode_type, 1, "Only migrated once")
+end)
+
+run_test("Menus, quickstart & packaging: Biblioteca Visual, v2026.07.1 ABI and no broken glyphs", function()
+    local order
+    with_stubs({ ["device"] = setmetatable({}, { __index = function() return function() return true end end }) }, {}, function()
+        order = dofile(preader_root .. "/frontend/ui/elements/reader_menu_order.lua")
+    end)
+    local count = {}
+    for _, items in pairs(order) do
+        for _, id in ipairs(items) do count[id] = (count[id] or 0) + 1 end
+    end
+    assert_eq(count.preader_library, 1, "Biblioteca Visual appears once in the reader menu")
+    assert_eq(order.main[1], "preader_library", "Biblioteca Visual is in the main tab")
+
+    local menu = read_file("frontend/apps/filemanager/filemanagermenu.lua")
+    assert_true(menu:find('{ _("Biblioteca Visual"), "library" }', 1, true), "Start with: Biblioteca Visual")
+    assert_true(not menu:find("getDefaultMenuButtons", 1, true), "filemanagermenu.lua must be based on v2026.07.1")
+    assert_true(read_file("reader.lua"):find('start_with == "library"', 1, true), "reader.lua handles it")
+    assert_true(read_file("tools/build-kobo-clara-colour.py"):find('"frontend/apps/filemanager/filemanagermenu.lua"', 1, true),
+        "filemanagermenu.lua is packaged")
+
+    local quickstart = read_file("frontend/ui/quickstart.lua")
+    assert_true(not quickstart:find("📑", 1, true), "Glyph missing from our fonts")
+    assert_true(not quickstart:find("Desactivado", 1, true), "The menu says Apagado")
+    for line in quickstart:gmatch("[^\n]+") do
+        assert_true(not line:find("!%[[^%]]*%]%([^%)]*%).*%)"),
+            "KOReader's Markdown parser would extend the image link up to the last parenthesis: " .. line)
+    end
+end)
+
+-- The mocks above can't crash like the C code does: whenever a desktop runtime of the KOReader release we ship is around,
+-- check against the real libblitbuffer & MuPDF, in a subprocess because failures abort the process.
+local real_libs_script = [==[
+local overlay, tmp = arg[1], arg[2]
+require("setupkoenv")
+package.path = overlay .. "/?.lua;" .. package.path
+package.loaded["datastorage"] = setmetatable({}, { __index = function() return function() return tmp end end })
+local function no() return false end
+local function yes() return true end
+G_reader_settings = { readSetting = function(_, _, default) return default end, saveSetting = no, has = no, hasNot = yes,
+    isTrue = no, isFalse = no, nilOrTrue = yes, nilOrFalse = yes }
+local defaults = dofile("defaults.lua")
+G_defaults = { readSetting = function(_, k) return defaults[k] end }
+local Geom = require("ui/geometry")
+local BB = require("ffi/blitbuffer")
+assert(BB:enableCBB(true), "C blitter unavailable")
+local W, H = 1072, 1448
+local Screen = { fb_bpp = 32, night_mode = true, isColorEnabled = yes,
+    getWidth = function() return W end, getHeight = function() return H end, getDPI = function() return 300 end,
+    getSize = function() return Geom:new{ x = 0, y = 0, w = W, h = H } end, scaleBySize = function(_, v) return v end }
+local Device = { screen = Screen, hasBGRFrameBuffer = yes, hasEinkScreen = yes, isAndroid = no, isDesktop = no,
+    isEmulator = no, isKindle = no, isPocketBook = no, hasSystemFonts = no, canHWDither = yes, enableCPUCores = no }
+package.loaded["device"] = Device
+require("document/canvascontext"):init(Device)
+
+local function openPage(name, w, h, content)
+    local objs = { "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+        ("<</Type/Page/Parent 2 0 R/MediaBox[0 0 %d %d]/Contents 4 0 R>>"):format(w, h),
+        ("<</Length %d>>stream\n%s\nendstream"):format(#content, content) }
+    local pdf, xref = "%PDF-1.4\n", "xref\n0 5\n0000000000 65535 f \n"
+    for i, obj in ipairs(objs) do
+        xref = xref .. ("%010d 00000 n \n"):format(#pdf)
+        pdf = pdf .. ("%d 0 obj%s endobj\n"):format(i, obj)
+    end
+    pdf = pdf .. xref .. ("trailer<</Size 5/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF"):format(#pdf)
+    local path = tmp .. "/" .. name
+    local f = assert(io.open(path, "wb"))
+    f:write(pdf)
+    f:close()
+    return require("document/pdfdocument"):new{ file = path }
+end
+local target = BB.new(W, H, BB.TYPE_BBRGB32)
+local function luma(x, y) return target:getPixel(x, y):getColor8().a end
+
+-- Night mode + Invert document on a page compacted to BB8
+local doc = openPage("night.pdf", W / 2, H / 2, "0 g 100 100 200 200 re f")
+doc.configurable.nightmode_document = 1
+doc.koptinterface:drawPage(doc, target, 0, 0, Screen:getSize(), 1, 2, 0, 1.0, 1.0)
+assert(not doc:getLastDrawnKaleidoMeta().is_colored)
+assert(luma(5, 5) == 0 and luma(400, 1000) == 255, "page isn't inverted")
+print("OK invert")
+
+-- Webtoon strip too tall for the cache, scrolled to fractional positions
+doc = openPage("webtoon.pdf", 800, 12000, "0 g 100 0 50 12000 re f")
+require("document/doccache").willAccept = no
+for i = 1, 300 do
+    local rect = Geom:new{ x = 0, y = i * 30.37, w = W, h = 900 + (i % 97) * 1.63 + 0.6 }
+    doc:drawPage(target, 0, 0, rect, 1, W / 800, 0, 1.0, 1.0)
+    local last = math.floor(rect.h) - 1
+    assert(luma(180, 0) < 40 and luma(180, last) < 40 and luma(500, 0) > 240 and luma(500, last) > 240, "missing rows")
+end
+collectgarbage()
+collectgarbage()
+print("OK webtoon")
+]==]
+
+local function shell_quote(s) return "'" .. s:gsub("'", "'\\''") .. "'" end
+
+run_test("real libblitbuffer & MuPDF: tall webtoon strips and inverted BB8 pages never crash", function()
+    local pwd = io.popen("cd " .. shell_quote(preader_root) .. " && pwd")
+    local root = pwd:read("*l")
+    pwd:close()
+    local runtime = os.getenv("PREADER_TEST_RUNTIME") or (root .. "/../build_cache/linux_runtime/lib/koreader")
+    local probe = io.open(runtime .. "/libs/libblitbuffer.so", "rb")
+    if not probe then
+        io.write("    [SKIP] no KOReader runtime in " .. runtime .. "\n")
+        return
+    end
+    probe:close()
+    local mktemp = io.popen("mktemp -d")
+    local tmp = mktemp:read("*l")
+    mktemp:close()
+    local f = assert(io.open(tmp .. "/real_libs.lua", "w"))
+    f:write(real_libs_script)
+    f:close()
+    os.execute("mkdir " .. shell_quote(tmp .. "/cache"))
+    local p = io.popen(string.format("cd %s && ./luajit %s %s %s 2>&1; echo \"exit=$?\"", shell_quote(runtime),
+        shell_quote(tmp .. "/real_libs.lua"), shell_quote(root .. "/frontend"), shell_quote(tmp)))
+    local out = p:read("*a")
+    p:close()
+    os.execute("rm -rf " .. shell_quote(tmp))
+    assert_true(out:find("OK invert", 1, true) and out:find("OK webtoon", 1, true) and out:find("exit=0", 1, true),
+        "real library check failed:\n" .. out:sub(-600))
+end)
+
+--------------------------------------------------------------------------------
+-- 12. LuaJIT syntax & bytecode (`luajit -bl`) check on all owned Lua files
 --------------------------------------------------------------------------------
 local owned_files = {
     "frontend/ui/kaleido_manga.lua",
@@ -1461,6 +2005,11 @@ local owned_files = {
     "frontend/document/doccache.lua",
     "frontend/apps/reader/modules/readerhighlight.lua",
     "frontend/apps/reader/readerui.lua",
+    "frontend/apps/filemanager/filemanagermenu.lua",
+    "frontend/ui/elements/reader_menu_order.lua",
+    "frontend/ui/preader_i18n.lua",
+    "frontend/ui/quickstart.lua",
+    "reader.lua",
 }
 
 for _, rel in ipairs(owned_files) do

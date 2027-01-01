@@ -385,7 +385,7 @@ function PageStreamer:syncProgress(book_id, page_num, total_pages, opts)
     end
 
     if self.sync_engine then
-        return self.sync_engine:pushProgress(book_id, p, tot, { completed = completed })
+        return self.sync_engine:pushProgress(book_id, p, tot, { completed = completed, quick = opts.quick })
     end
     if self.cache then
         self.cache:updateBookProgress(book_id, p, completed)

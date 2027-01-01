@@ -20,7 +20,7 @@ Settings.DEFAULTS = {
     total_timeout = -1,               -- Uncapped total download duration (large CBZ support)
 
     -- Download & Naming
-    download_dir = "",                -- Empty = fallback to KOReader home_dir
+    download_dir = "",                -- Empty = home_dir, or <device home>/Manga when that is unset too
     download_to_library_subfolder = false,
     download_to_series_subfolder = true,
     filename_template = "{number}",
@@ -31,7 +31,8 @@ Settings.DEFAULTS = {
     -- Reader & Sync
     use_komga_sync = true,
     sync_pull_strategy = "prompt",    -- "prompt" | "silent" | "off"
-    auto_prefetch_next = 2,           -- Prefetch next N chapters automatically
+    auto_prefetch_next = 0,           -- Chapters to download ahead. Opt-in: the screen does not respond meanwhile
+    auto_prefetch_version = 2,        -- 2 = the old automatic default of 2 chapters was already turned off
     keep_recent_chapters = 0,         -- 0 = keep all; >0 removes older finished chapter files (keeps .sdr)
     auto_manga_mode = true,           -- Auto RTL + PReader Manga Mode for RIGHT_TO_LEFT manga
     skip_end_of_book_prompt = false,
@@ -44,9 +45,10 @@ Settings.DEFAULTS = {
     stream_prefetch_pages = 2,           -- Next N pages prefetched during streaming (0-5)
 
     -- UI & Cover Cache
-    view_mode = "grid",               -- "grid" (3x3 color covers) | "list"
+    view_mode = "grid",               -- "grid" (3x2 large color covers) | "list"
     grid_columns = 3,
-    grid_rows = 3,
+    grid_rows = 2,
+    grid_layout_version = 2,          -- 2 = old automatic 3x3 default already migrated to 3x2
     list_rows = 6,
     cache_covers = true,
     never_update_covers = false,
@@ -133,6 +135,14 @@ function Settings:reload()
             else
                 self.data[k] = deepCopy(default_val)
             end
+        end
+        -- Older versions wrote every default to disk, so "3 rows" was never a choice. Move it to 3x2 once.
+        if self.store:readSetting("grid_layout_version") == nil and self.store:readSetting("grid_rows") == 3 then
+            self.data.grid_rows = Settings.DEFAULTS.grid_rows
+        end
+        -- Same story: "2 chapters ahead" was the default, and it froze the screen on every chapter opened.
+        if self.store:readSetting("auto_prefetch_version") == nil and self.store:readSetting("auto_prefetch_next") == 2 then
+            self.data.auto_prefetch_next = Settings.DEFAULTS.auto_prefetch_next
         end
     end
     return self.data
@@ -273,6 +283,8 @@ function Settings:deleteProfile(name)
     return true
 end
 
+-- Folder for downloads, or nil when there is nowhere to put them. A new install has neither
+-- download_dir nor home_dir: KOReader itself then uses the home folder of the device.
 function Settings:getEffectiveDownloadDir()
     local custom = self:get("download_dir", "")
     if type(custom) == "string" and custom ~= "" then
@@ -283,6 +295,11 @@ function Settings:getEffectiveDownloadDir()
         if type(home) == "string" and home ~= "" then
             return home
         end
+    end
+    local ok, Device = pcall(require, "device")
+    local device_home = ok and type(Device) == "table" and Device.home_dir
+    if type(device_home) == "string" and device_home ~= "" then
+        return (device_home:gsub("/+$", "")) .. "/Manga"
     end
     return nil
 end

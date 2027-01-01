@@ -472,12 +472,26 @@ function Document:resetTileCacheValidity()
     self.tile_cache_validity_ts = os.time()
 end
 
-function Document:getFullPageHash(pageno, zoom, rotation, gamma, saturation)
+-- Everything that changes the pixels produced by the Kaleido reading pipeline has to be part of the tile hash,
+-- otherwise toggling a display setting would keep serving stale tiles (from RAM *and* from the disk cache).
+function Document:_getKaleidoHashKey(raw)
+    if raw or not self:_isKaleidoMangaEnabled() then
+        return "|km:off"
+    end
+    local compact_bw, derainbow_mode, contrast_preset, sat_boost = self:_getKaleidoSettings()
+    return "|km:"..(compact_bw and "8" or "32")
+                 .."|"..tostring(derainbow_mode)
+                 .."|"..tostring(contrast_preset)
+                 .."|"..tostring(sat_boost)
+end
+
+-- raw: hash for a tile that bypasses the Kaleido reading pipeline (i.e., covers)
+function Document:getFullPageHash(pageno, zoom, rotation, gamma, saturation, raw)
     return "renderpg|"..self.file.."|"..self.mod_time.."|"..pageno.."|"
                     ..zoom.."|"..rotation.."|"..gamma.."|"..(self.configurable.background_cleanup or 0).."|"
                     ..self.render_mode..(self.render_color and "|color" or "|bw")
                     ..(self.reflowable_font_size and "|"..self.reflowable_font_size or "")
-                    .."|"..saturation
+                    .."|"..saturation..self:_getKaleidoHashKey(raw)
 end
 
 function Document:getPagePartHash(pageno, zoom, rotation, gamma, saturation, rect)
@@ -486,7 +500,18 @@ function Document:getPagePartHash(pageno, zoom, rotation, gamma, saturation, rec
                     .."|"..rotation.."|"..gamma.."|"..(self.configurable.background_cleanup or 0).."|"
                     ..self.render_mode..(self.render_color and "|color" or "|bw")
                     ..(self.reflowable_font_size and "|"..self.reflowable_font_size or "")
-                    .."|"..saturation
+                    .."|"..saturation..self:_getKaleidoHashKey()
+end
+
+function Document:_getKaleidoSettings()
+    local settings = G_reader_settings
+    local compact_bw = not settings or settings:nilOrTrue("preader_kaleido_compact_bw")
+    local derainbow_mode = settings and settings:readSetting("preader_kaleido_derainbow_mode") or "balanced"
+    local contrast_preset = settings and settings:readSetting("preader_manga_contrast_preset")
+        or KaleidoManga.DEFAULT_CONTRAST_PRESET
+    local sat_boost = settings and settings:readSetting("preader_kaleido_saturation_boost")
+        or KaleidoManga.DEFAULT_SATURATION_BOOST
+    return compact_bw, derainbow_mode, contrast_preset, sat_boost
 end
 
 function Document:_isKaleidoMangaEnabled()
@@ -510,10 +535,7 @@ function Document:_applyKaleidoMangaPipeline(tile)
     local meta = KaleidoManga.analyzeBlitBuffer(tile.bb, { is_bgr = is_bgr })
     tile.preader_meta = meta
 
-    local compact_bw = not G_reader_settings or G_reader_settings:nilOrTrue("preader_kaleido_compact_bw")
-    local derainbow_mode = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_derainbow_mode")) or "balanced"
-    local contrast_preset = (G_reader_settings and G_reader_settings:readSetting("preader_manga_contrast_preset")) or KaleidoManga.DEFAULT_CONTRAST_PRESET
-    local sat_boost = (G_reader_settings and G_reader_settings:readSetting("preader_kaleido_saturation_boost")) or KaleidoManga.DEFAULT_SATURATION_BOOST
+    local compact_bw, derainbow_mode, contrast_preset, sat_boost = self:_getKaleidoSettings()
 
     if not meta.is_colored then
         local dr_strength = 0
@@ -561,9 +583,18 @@ function Document:getLastDrawnKaleidoMeta()
     return self._last_drawn_meta
 end
 
+-- KoptInterface draws reflowed & optimized pages without going through Document:drawPage,
+-- so ReaderView calls this before each draw to avoid inheriting the metadata of an older page.
+function Document:clearLastDrawnKaleidoMeta()
+    self._last_drawn_meta = nil
+end
+
 function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hinting)
     -- If rect contains a nested scaled_rect object, our caller handled scaling itself (e.g., drawPagePart)
     local is_prescaled = rect and rect.scaled_rect ~= nil or false
+    -- drawPage always passes a rect, and hintPage always sets hinting: a full page requested with neither
+    -- is a cover (KoptInterface:getCoverPageImage), which must not go through the reading pipeline.
+    local is_cover = not rect and not hinting
 
     local hash, hash_excerpt, tile
     if is_prescaled then
@@ -571,7 +602,7 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
 
         tile = DocCache:check(hash, TileCacheItem)
     else
-        hash = self:getFullPageHash(pageno, zoom, rotation, gamma, saturation)
+        hash = self:getFullPageHash(pageno, zoom, rotation, gamma, saturation, is_cover)
 
         tile = DocCache:check(hash, TileCacheItem)
 
@@ -658,11 +689,16 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
 
     dc:setBackgroundCleanup((self.configurable.background_cleanup or 0) ~= 0)
 
+    -- In scroll mode, rect (hence size) can be fractional. MuPDF truncates (offset + length) while the BB truncates
+    -- length alone, so it would write one row or column past the end of our buffer: only ever pass it integers.
+    local render_x, render_y = math.floor(size.x), math.floor(size.y)
+    local render_w, render_h = math.max(1, math.floor(size.w)), math.max(1, math.floor(size.h))
+
     -- Render the page: prefer zero-copy page:draw_new (MuPDF) to avoid 6.2MB redundant alloc + memcpy
     local page = self._document:openPage(pageno)
     local bb
-    if page.draw_new and size.w > 0 and size.h > 0 then
-        local ok_draw, rendered_bb = pcall(page.draw_new, page, dc, size.w, size.h, size.x, size.y)
+    if page.draw_new then
+        local ok_draw, rendered_bb = pcall(page.draw_new, page, dc, render_w, render_h, render_x, render_y)
         if ok_draw and rendered_bb then
             bb = rendered_bb
         else
@@ -670,24 +706,27 @@ function Document:renderPage(pageno, rect, zoom, rotation, gamma, saturation, hi
         end
     end
     if not bb then
-        bb = Blitbuffer.new(size.w, size.h, self.render_color and self.color_bb_type or nil)
-        page:draw(dc, bb, size.x, size.y, self.render_mode)
+        bb = Blitbuffer.new(render_w, render_h, self.render_color and self.color_bb_type or nil)
+        page:draw(dc, bb, render_x, render_y, self.render_mode)
     end
     page:close()
 
     -- Wrap our BB in a cache item for DocCache
     tile = TileCacheItem:new{
-        persistent = not is_prescaled, -- we don't want to dump page fragments to disk (unnecessary, and it would confuse DocCache's heuristics)
+        -- we don't want to dump page fragments or covers to disk (unnecessary, and it would confuse DocCache's heuristics)
+        persistent = not is_prescaled and not is_cover,
         doc_path = self.file,
         created_ts = os.time(),
-        excerpt = size,
+        -- Copied, because size may be the caller's own (mutable) visible_area.
+        -- Keeps the unrounded origin, so that the first row we rendered matches the first row the caller asks for.
+        excerpt = Geom:new{ x = size.x, y = size.y, w = size.w, h = size.h },
         pageno = pageno,
         bb = bb,
     }
 
     -- PReader Kaleido 3 pipeline: classify B&W vs Color, compact B&W to 8bpp (4x RAM savings),
     -- suppress screentone rainbow moire, and boost color saturation on color pages.
-    if self:_isKaleidoMangaEnabled() then
+    if not is_cover and self:_isKaleidoMangaEnabled() then
         local ok_km, err_km = pcall(self._applyKaleidoMangaPipeline, self, tile)
         if not ok_km then
             logger.warn("KaleidoManga pipeline error:", err_km)
@@ -753,11 +792,22 @@ function Document:drawPageInverted(target, x, y, rect, pageno, zoom, rotation, g
         end
     end
     self._last_drawn_meta = tile and tile.preader_meta or nil
-    target:invertblitFrom(tile.bb,
-        x, y,
-        rect.x - tile.excerpt.x,
-        rect.y - tile.excerpt.y,
-        rect.w, rect.h)
+    if target:getType() == tile.bb:getType() then
+        target:invertblitFrom(tile.bb,
+            x, y,
+            rect.x - tile.excerpt.x,
+            rect.y - tile.excerpt.y,
+            rect.w, rect.h)
+    else
+        -- The C blitter's BB_invert_blit_from calls exit(1) on mismatched types,
+        -- which is what we get with a B&W page compacted to BB8 on a color (BBRGB32) screen.
+        target:blitFrom(tile.bb,
+            x, y,
+            rect.x - tile.excerpt.x,
+            rect.y - tile.excerpt.y,
+            rect.w, rect.h)
+        target:invertRect(x, y, rect.w, rect.h)
+    end
 end
 
 function Document:getDrawnImagesStatistics()

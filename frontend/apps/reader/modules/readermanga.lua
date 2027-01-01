@@ -23,6 +23,7 @@ local ReaderManga = InputContainer:extend{
     manga_mode = false,
     webtoon_mode = false,
     _pre_webtoon_state = nil,
+    _pre_manga_state = nil,
     _webtoon_override_set = false,
     DERAINBOW_MODES = { "off", "balanced", "strong" },
     DERAINBOW_LABELS = {
@@ -105,6 +106,7 @@ end
 
 function ReaderManga:onReadSettings(config)
     self.manga_mode = config:isTrue("manga_mode")
+    self._pre_manga_state = config:readSetting("manga_prev_state")
     if config:has("webtoon_mode") then
         self.webtoon_mode = config:isTrue("webtoon_mode")
         self._webtoon_override_set = true
@@ -143,6 +145,9 @@ function ReaderManga:onReaderReady()
                 self._pre_webtoon_state.page_gap_height = self.view.page_gap.height
             end
             self.view.page_gap.height = 0
+            -- The page states were already computed with the regular page gap, which would leave
+            -- a strip of that height unpainted at the bottom of the screen.
+            self.ui:handleEvent(Event:new("InitScrollPageStates"))
         end
         return
     end
@@ -186,6 +191,11 @@ function ReaderManga:onSaveSettings()
         else
             self.ui.doc_settings:delSetting("webtoon_prev_state")
         end
+        if self._pre_manga_state then
+            self.ui.doc_settings:saveSetting("manga_prev_state", self._pre_manga_state)
+        else
+            self.ui.doc_settings:delSetting("manga_prev_state")
+        end
         if self.ui.paging then
             self.ui.doc_settings:saveSetting("manga_split_spreads", self.ui.paging.manga_split_spreads and true or false)
             self.ui.doc_settings:saveSetting("manga_spread_mode", self.ui.paging.manga_spread_mode or "split")
@@ -207,9 +217,20 @@ end
 
 function ReaderManga:setMangaMode(enabled)
     enabled = enabled and true or false
+    local was_manga_mode = self.manga_mode
     self.manga_mode = enabled
 
     if enabled then
+        -- Remember what to go back to. If Webtoon Mode suspended Manga Mode, we already know.
+        local pre_webtoon = self.webtoon_mode and self._pre_webtoon_state
+        if not was_manga_mode and not (pre_webtoon and pre_webtoon.manga_mode) then
+            local split_spreads = self.ui.paging and self.ui.paging.manga_split_spreads
+            if pre_webtoon then
+                split_spreads = pre_webtoon.manga_split_spreads
+            end
+            self._pre_manga_state = { manga_split_spreads = split_spreads and true or false }
+        end
+
         -- Exiting Webtoon Mode cleanly if it was active
         if self.webtoon_mode then
             if self.view and self.view.page_gap and self._pre_webtoon_state
@@ -259,6 +280,7 @@ function ReaderManga:setMangaMode(enabled)
             self.ui.doc_settings:saveSetting("zoom_mode", "page")
             self.ui.doc_settings:saveSetting("kopt_trim_page", 3)
             self.ui.doc_settings:saveSetting("manga_split_spreads", true)
+            self.ui.doc_settings:saveSetting("manga_prev_state", self._pre_manga_state)
         end
 
         Notification:notify(_("Manga Mode enabled (RTL + Spread Split)."))
@@ -273,14 +295,25 @@ function ReaderManga:setMangaMode(enabled)
             self.ui.zooming.zoom_bottom_to_top = false
             self.ui.zooming.zoom_direction_vertical = false
         end
+        local restore_split = self.ui.paging and self.ui.paging.manga_split_spreads
+        if was_manga_mode then
+            if self._pre_manga_state then
+                restore_split = self._pre_manga_state.manga_split_spreads
+            else
+                restore_split = G_reader_settings:isTrue("manga_split_spreads")
+            end
+        end
+        restore_split = restore_split and true or false
+        self._pre_manga_state = nil
         if self.ui.paging and self.ui.paging.setMangaSplitSpreads then
-            self.ui.paging:setMangaSplitSpreads(false)
+            self.ui.paging:setMangaSplitSpreads(restore_split)
         end
         if self.ui.doc_settings then
             self.ui.doc_settings:saveSetting("manga_mode", false)
+            self.ui.doc_settings:delSetting("manga_prev_state")
             self.ui.doc_settings:saveSetting("inverse_reading_order", false)
             self.ui.doc_settings:saveSetting("kopt_zoom_direction", 7)
-            self.ui.doc_settings:saveSetting("manga_split_spreads", false)
+            self.ui.doc_settings:saveSetting("manga_split_spreads", restore_split)
         end
         Notification:notify(_("Manga Mode disabled."))
     end
@@ -306,6 +339,7 @@ function ReaderManga:setWebtoonMode(enabled, opts)
                 zoom_mode = (self.ui.zooming and self.ui.zooming.zoom_mode)
                     or (self.view and self.view.zoom_mode) or "page",
                 page_scroll = (self.view and self.view.page_scroll) and true or false,
+                inverse_reading_order = (self.view and self.view.inverse_reading_order) and true or false,
                 trim_page = self.document and self.document.configurable and self.document.configurable.trim_page,
                 page_gap_height = self.view and self.view.page_gap and self.view.page_gap.height or nil,
             }
@@ -321,6 +355,9 @@ function ReaderManga:setWebtoonMode(enabled, opts)
         if self.ui.paging and self.ui.paging.setMangaSplitSpreads then
             self.ui.paging:setMangaSplitSpreads(false)
         end
+
+        -- Vertical strips have no right-to-left order, don't keep the tap zones of Manga Mode mirrored
+        self.ui:handleEvent(Event:new("ToggleReadingOrder", false))
 
         -- Seamless strip-to-strip vertical flow (zero gray gap bar)
         if self.view and self.view.page_gap then
@@ -347,6 +384,7 @@ function ReaderManga:setWebtoonMode(enabled, opts)
         if self.ui.doc_settings then
             self.ui.doc_settings:saveSetting("webtoon_mode", true)
             self.ui.doc_settings:saveSetting("webtoon_prev_state", self._pre_webtoon_state)
+            self.ui.doc_settings:saveSetting("inverse_reading_order", false)
             self.ui.doc_settings:saveSetting("manga_mode", false)
             self.ui.doc_settings:saveSetting("manga_split_spreads", false)
             self.ui.doc_settings:saveSetting("kopt_page_scroll", 1)
@@ -376,7 +414,14 @@ function ReaderManga:setWebtoonMode(enabled, opts)
         local restore_zoom = (prev and prev.zoom_mode) or "page"
         local restore_trim = (prev and prev.trim_page ~= nil) and prev.trim_page or 3
 
+        -- States saved by older versions don't have it, but Manga Mode always implies it
+        local restore_rtl = restore_manga
+        if prev and prev.inverse_reading_order ~= nil then
+            restore_rtl = prev.inverse_reading_order
+        end
+
         self.manga_mode = restore_manga
+        self.ui:handleEvent(Event:new("ToggleReadingOrder", restore_rtl))
 
         if self.view and self.view.page_gap and prev and prev.page_gap_height ~= nil then
             self.view.page_gap.height = prev.page_gap_height
@@ -398,6 +443,7 @@ function ReaderManga:setWebtoonMode(enabled, opts)
         if self.ui.doc_settings then
             self.ui.doc_settings:saveSetting("webtoon_mode", false)
             self.ui.doc_settings:delSetting("webtoon_prev_state")
+            self.ui.doc_settings:saveSetting("inverse_reading_order", restore_rtl)
             self.ui.doc_settings:saveSetting("manga_mode", restore_manga)
             self.ui.doc_settings:saveSetting("manga_split_spreads", restore_split)
             self.ui.doc_settings:saveSetting("kopt_page_scroll", restore_scroll and 1 or 0)

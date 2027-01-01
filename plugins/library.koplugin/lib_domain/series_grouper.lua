@@ -5,6 +5,7 @@
 -- standalone Books strictly unmerged and distinct sequels separated.
 
 local PathUtil = require("lib_common/pathutil")
+local L10n = require("lib_common/l10n")
 
 local SeriesGrouper = {}
 
@@ -28,6 +29,16 @@ local DIACRITIC_MAP = {
     ["’"] = "'", ["‘"] = "'", ["“"] = '"', ["”"] = '"',
     ["–"] = "-", ["—"] = "-", ["−"] = "-",
     ["【"] = "[", ["】"] = "]", ["《"] = "[", ["》"] = "]",
+    ["¡"] = "!", ["¿"] = "?", ["«"] = '"', ["»"] = '"', ["…"] = "...", ["·"] = " ", ["・"] = " ",
+}
+
+-- Container folders that say nothing about a book. Matching them would make a search for
+-- "manga" or "libros" return the whole library.
+local SEARCH_IGNORED_FOLDERS = {
+    manga = true, mangas = true, comic = true, comics = true,
+    book = true, books = true, ebook = true, ebooks = true, libro = true, libros = true,
+    library = true, biblioteca = true, onboard = true,
+    download = true, downloads = true, descargas = true,
 }
 
 -- Generic container folder names that are NOT manga series titles.
@@ -345,33 +356,6 @@ function SeriesGrouper.extractOrderInfo(filename, comicinfo)
         return string.format("%08d", tonumber(d) or 0)
     end))
 
-    -- Format clean human-readable short label ("Tomo 1", "Cap. 45.5", "Tomo 8 · Cap. 78", "Extra")
-    local function fmtNum(n)
-        if not n then return "" end
-        if n == math.floor(n) then return tostring(math.floor(n)) end
-        return tostring(n)
-    end
-
-    local short_label
-    if volume and chapter then
-        short_label = "Vol. " .. fmtNum(volume) .. " · Cap. " .. fmtNum(chapter)
-    elseif volume then
-        short_label = "Tomo " .. fmtNum(volume)
-    elseif chapter then
-        if chapter_end then
-            short_label = "Cap. " .. fmtNum(chapter) .. "-" .. fmtNum(chapter_end)
-        else
-            short_label = "Cap. " .. fmtNum(chapter)
-        end
-    elseif is_extra then
-        short_label = "Extra"
-    else
-        short_label = raw_stem
-    end
-    if is_extra and (volume or chapter) then
-        short_label = short_label .. " (Extra)"
-    end
-
     -- Precompute strict-weak-ordering sort tuple:
     --   bucket 1 = volume-only (Vol. 1, Vol. 2)
     --   bucket 2 = chapter-bearing (Cap. 10, Vol. 1 Ch. 5, Cap. 10.5, Cap. 92.5 Extra)
@@ -396,13 +380,38 @@ function SeriesGrouper.extractOrderInfo(filename, comicinfo)
         chapter = chapter,
         chapter_end = chapter_end,
         is_extra = is_extra,
-        short_label = short_label,
+        stem = raw_stem,
         sort_bucket = bucket,
         sort_primary = primary,
         sort_secondary = secondary,
         sort_extra = is_extra and 1 or 0,
         nat_key = nat_key,
     }
+end
+
+local function formatNumber(n)
+    return n == math.floor(n) and string.format("%d", n) or tostring(n)
+end
+
+-- Short label of a chapter item: "Vol. 1", "Cap. 45.5", "Vol. 8 · Cap. 78", "Cap. 92.5 · Extra".
+function SeriesGrouper.shortLabel(item)
+    local order = item and item.order
+    if not order then return item and item.filename or "" end
+    local label
+    if order.volume and order.chapter then
+        label = L10n.template("Vol. %1 · Ch. %2", formatNumber(order.volume), formatNumber(order.chapter))
+    elseif order.volume then
+        label = L10n.template("Vol. %1", formatNumber(order.volume))
+    elseif order.chapter then
+        local num = formatNumber(order.chapter)
+        if order.chapter_end then num = num .. "-" .. formatNumber(order.chapter_end) end
+        label = L10n.template("Ch. %1", num)
+    end
+    if order.is_extra then
+        return label and L10n.template("%1 · Extra", label) or L10n.t("Extra")
+    end
+    if label then return label end
+    return order.stem ~= "" and order.stem or item.filename or ""
 end
 
 -- Strict weak ordering comparator for chapters/volumes inside a series.
@@ -584,7 +593,7 @@ end
 
 -- Clean a raw folder/file title into a human-friendly display title (preserving original nice casing).
 local function cleanDisplayTitle(raw)
-    if type(raw) ~= "string" or raw == "" then return "Sin título" end
+    if type(raw) ~= "string" or raw == "" then return L10n.t("Untitled") end
     local s = raw:gsub("^%s+", ""):gsub("%s+$", "")
     -- Strip leading [Author/ScanGroup] tags only if something remains
     local without_tags = s:gsub("^%b[]%s*", ""):gsub("%s*%b[]$", ""):gsub("^%s+", ""):gsub("%s+$", "")
@@ -772,6 +781,91 @@ local function ufUnion(parent, a, b)
     end
 end
 
+local function isComplete(item)
+    return item.status == "complete" or (tonumber(item.percent_finished) or 0) >= 0.98
+end
+
+-- Pick the chapter behind the "Continue reading" button:
+--   1. the most recently opened chapter, when it is not finished
+--   2. otherwise the next unfinished chapter after it
+--   3. otherwise the first unfinished chapter anywhere, or chapter one when everything is read
+function SeriesGrouper.pickContinueItem(items)
+    local last_idx, last_open = nil, 0
+    for idx, it in ipairs(items) do
+        local opened = tonumber(it.last_open) or 0
+        -- Same timestamp (synced devices): the furthest one wins
+        if opened > 0 and opened >= last_open then
+            last_idx, last_open = idx, opened
+        end
+    end
+    if not last_idx then
+        -- No dates at all: assume the furthest chapter touched is the last one opened
+        for idx, it in ipairs(items) do
+            if isComplete(it) or (tonumber(it.percent_finished) or 0) > 0 then last_idx = idx end
+        end
+    end
+
+    if last_idx then
+        local last = items[last_idx]
+        if not isComplete(last) then return last end
+        for idx = last_idx + 1, #items do
+            local it = items[idx]
+            local a, b = it.order or {}, last.order or {}
+            -- The same chapter from another source or language is not the next one
+            local same = a.chapter == b.chapter and a.volume == b.volume and (a.chapter or a.volume) ~= nil
+                and a.is_extra == b.is_extra
+            if not same and not isComplete(it) then return it end
+        end
+    end
+    for _, it in ipairs(items) do
+        if not isComplete(it) then return it end
+    end
+    return items[1]
+end
+
+-- Compute counters, status, dates and the Continue Reading target from `card.items` (already sorted).
+-- Cheap enough to run on one card after closing a book, instead of regrouping the library.
+function SeriesGrouper.finalizeSeriesCard(card)
+    local total = #card.items
+    local completed, reading, progress_sum = 0, 0, 0
+    local max_last_open, max_mtime, volumes = 0, 0, 0
+    for _, it in ipairs(card.items) do
+        local pct = tonumber(it.percent_finished) or 0
+        max_last_open = math.max(max_last_open, tonumber(it.last_open) or 0)
+        max_mtime = math.max(max_mtime, tonumber(it.mtime) or 0)
+        if it.order and it.order.volume and not it.order.chapter then volumes = volumes + 1 end
+        if isComplete(it) then
+            completed = completed + 1
+            progress_sum = progress_sum + 1
+        elseif it.status == "reading" or pct > 0 then
+            reading = reading + 1
+            progress_sum = progress_sum + pct
+        end
+    end
+
+    local first = card.items[1]
+    card.total_count = total
+    card.completed_count = completed
+    card.reading_count = reading
+    card.unread_count = total - completed - reading
+    card.all_volumes = total > 0 and volumes == total
+    card.progress_ratio = total > 0 and (progress_sum / total) or 0
+    if total > 0 and completed == total then
+        card.status = "complete"
+    elseif completed > 0 or reading > 0 then
+        card.status = "reading"
+    else
+        card.status = "new"
+    end
+    card.last_open = max_last_open
+    card.added_at = max_mtime
+    card.continue_item = SeriesGrouper.pickContinueItem(card.items)
+    card.primary_dir = first and first.path and (PathUtil.splitPath(first.path)) or nil
+    card.root_dir = first and first.root_dir or nil
+    card.representative_path = first and first.path or nil
+    return card
+end
+
 -- Cluster an array of normalized manga file items into Series Cards.
 -- Scales effortlessly to 40,000+ items: O(N) exact bucketing + indexed fuzzy merge over K unique buckets.
 function SeriesGrouper.clusterSeries(manga_items, opts)
@@ -786,7 +880,7 @@ function SeriesGrouper.clusterSeries(manga_items, opts)
     for idx, item in ipairs(manga_items) do
         local filename = item.filename
         if not filename or filename == "" then
-            _, filename = PathUtil.splitPath(item.path or "")
+            filename = select(2, PathUtil.splitPath(item.path or ""))
         end
         local fname_title, is_ch_only, has_scan_prefix = SeriesGrouper.extractFilenameSeriesStem(filename)
         local fname_norm, fname_comp = SeriesGrouper.normalizeTitle(fname_title)
@@ -876,11 +970,16 @@ function SeriesGrouper.clusterSeries(manga_items, opts)
             chosen_raw = p.sf_name
             chosen_norm, chosen_comp = p.sf_norm, p.sf_comp
         else
-            chosen_raw = SeriesGrouper.stripExtension(p.filename)
+            if p.sf_name and not is_category_folder[p.sf_path] then
+                chosen_raw = p.sf_name
+            else
+                chosen_raw = p.fname_title ~= "" and p.fname_title or SeriesGrouper.stripExtension(p.filename)
+            end
             chosen_norm, chosen_comp = SeriesGrouper.normalizeTitle(chosen_raw)
             if chosen_comp == "" then
-                chosen_norm = "sin titulo"
-                chosen_comp = "sintitulo"
+                -- Titles without any Latin letter or digit (Japanese, Cyrillic...) are their own key
+                chosen_norm = chosen_raw ~= "" and chosen_raw or "untitled"
+                chosen_comp = chosen_norm
             end
         end
 
@@ -921,6 +1020,7 @@ function SeriesGrouper.clusterSeries(manga_items, opts)
             root_dir = item.root_dir,
             kind = "manga",
             comicinfo = ci,
+            author = ci and ci.writer or item.author,
             order = order,
             percent_finished = item.percent_finished or 0,
             status = item.status or "new",
@@ -1035,99 +1135,13 @@ function SeriesGrouper.clusterSeries(manga_items, opts)
         local dst = card.items
         for _, it in ipairs(b.items) do
             dst[#dst + 1] = it
+            if not card.author and it.author then card.author = it.author end
         end
     end
 
-    -- Sort chapters inside each series & compute aggregate progress + Continue Reading target
     for _, card in ipairs(series_list) do
         table.sort(card.items, SeriesGrouper.compareChapters)
-
-        local total = #card.items
-        local completed = 0
-        local reading = 0
-        local unread = 0
-        local progress_sum = 0
-        local max_last_open = 0
-        local max_mtime = 0
-        local most_recent_reading = nil
-        local highest_completed_idx = 0
-
-        for idx, it in ipairs(card.items) do
-            local st = it.status or "new"
-            local pct = tonumber(it.percent_finished) or 0
-            local lo = tonumber(it.last_open) or 0
-            local mt = tonumber(it.mtime) or 0
-            if lo > max_last_open then max_last_open = lo end
-            if mt > max_mtime then max_mtime = mt end
-
-            if st == "complete" or pct >= 0.98 then
-                completed = completed + 1
-                progress_sum = progress_sum + 1
-                highest_completed_idx = idx
-            elseif st == "reading" or pct > 0 then
-                reading = reading + 1
-                progress_sum = progress_sum + math.min(0.99, pct)
-                if not most_recent_reading or lo >= (most_recent_reading.last_open or 0) then
-                    most_recent_reading = it
-                end
-            else
-                unread = unread + 1
-            end
-        end
-
-        -- Pick Continue Reading target:
-        -- 1. Most recently opened in-progress chapter
-        -- 2. First unread chapter after the highest completed chapter
-        -- 3. First unread chapter anywhere
-        -- 4. First chapter in reading order
-        local continue_item = most_recent_reading
-        if not continue_item and highest_completed_idx > 0 then
-            for idx = highest_completed_idx + 1, total do
-                local st = card.items[idx].status or "new"
-                if st ~= "complete" then
-                    continue_item = card.items[idx]
-                    break
-                end
-            end
-        end
-        if not continue_item then
-            for idx = 1, total do
-                if (card.items[idx].status or "new") ~= "complete" then
-                    continue_item = card.items[idx]
-                    break
-                end
-            end
-        end
-        if not continue_item then
-            continue_item = card.items[1]
-        end
-
-        local series_status
-        if total > 0 and completed == total then
-            series_status = "complete"
-        elseif completed > 0 or reading > 0 then
-            series_status = "reading"
-        else
-            series_status = "new"
-        end
-
-        -- Pick primary folder (for folder cover lookup) and representative file (first chapter)
-        local primary_dir = nil
-        if card.items[1] and card.items[1].path then
-            primary_dir = PathUtil.splitPath(card.items[1].path)
-        end
-
-        card.total_count = total
-        card.completed_count = completed
-        card.reading_count = reading
-        card.unread_count = unread
-        card.progress_ratio = total > 0 and (progress_sum / total) or 0
-        card.status = series_status
-        card.last_open = max_last_open
-        card.added_at = max_mtime
-        card.continue_item = continue_item
-        card.primary_dir = primary_dir
-        card.representative_path = card.items[1] and card.items[1].path or nil
+        SeriesGrouper.finalizeSeriesCard(card)
         card._title_score = nil
     end
 
@@ -1138,7 +1152,7 @@ end
 function SeriesGrouper.buildBookCard(item)
     local filename = item.filename
     if not filename or filename == "" then
-        _, filename = PathUtil.splitPath(item.path or "")
+        filename = select(2, PathUtil.splitPath(item.path or ""))
     end
     local raw_title = item.title
     if type(raw_title) ~= "string" or raw_title == "" then
@@ -1165,6 +1179,8 @@ function SeriesGrouper.buildBookCard(item)
         title = raw_title,
         path = item.path,
         filename = filename,
+        author = item.author,
+        root_dir = item.root_dir,
         primary_dir = dir,
         representative_path = item.path,
         format_badge = ext,
@@ -1178,6 +1194,79 @@ function SeriesGrouper.buildBookCard(item)
         added_at = tonumber(item.mtime) or 0,
         size = tonumber(item.size) or 0,
     }
+end
+
+-- Normalize text for searching: no accents, case, punctuation or hyphens. Non-Latin scripts are kept.
+function SeriesGrouper.normalizeSearch(str)
+    if type(str) ~= "string" or str == "" then return "" end
+    local s = SeriesGrouper.foldDiacritics(str):lower()
+    s = s:gsub("'", ""):gsub("[^a-z0-9\128-\255]+", " "):gsub("^ ", ""):gsub(" $", "")
+    return s
+end
+
+-- Immediate folder name worth searching, or nil for library roots and generic containers.
+local function searchableFolder(dir, root_dir)
+    if not dir or dir == "" or dir == root_dir then return nil end
+    local name = SeriesGrouper.normalizeSearch(select(2, PathUtil.splitPath(dir)))
+    if name == "" or SEARCH_IGNORED_FOLDERS[name] then return nil end
+    return name
+end
+
+local function addTo(set, list, text)
+    if text and text ~= "" and not set[text] then
+        set[text] = true
+        list[#list + 1] = text
+    end
+end
+
+-- Title, series, author and folder names of a card. Cached on the card.
+local function mainHaystack(card)
+    if not card._search_main then
+        local set, list = {}, {}
+        addTo(set, list, SeriesGrouper.normalizeSearch(card.title))
+        addTo(set, list, SeriesGrouper.normalizeSearch(card.author))
+        for _, it in ipairs(card.items or { card }) do
+            addTo(set, list, searchableFolder((PathUtil.splitPath(it.path or "")), it.root_dir))
+        end
+        card._search_main = "\n" .. table.concat(list, "\n")
+        card._search_main_compact = card._search_main:gsub(" ", "")
+    end
+    return card._search_main, card._search_main_compact
+end
+
+-- Filenames and chapter titles. Only built when the main haystack is not enough.
+local function fileHaystack(card)
+    if not card._search_files then
+        local set, list = {}, {}
+        for _, it in ipairs(card.items or { card }) do
+            addTo(set, list, SeriesGrouper.normalizeSearch(SeriesGrouper.stripExtension(it.filename or "")))
+            addTo(set, list, it.comicinfo and SeriesGrouper.normalizeSearch(it.comicinfo.title))
+        end
+        card._search_files = table.concat(list, "\n")
+    end
+    return card._search_files
+end
+
+-- Split a query into normalized words.
+function SeriesGrouper.searchWords(query)
+    local words = {}
+    for word in SeriesGrouper.normalizeSearch(query):gmatch("%S+") do words[#words + 1] = word end
+    return words
+end
+
+-- True when ALL words appear somewhere in the card (title, series, author, folder or filenames).
+function SeriesGrouper.cardMatches(card, words)
+    local main, compact = mainHaystack(card)
+    for _, word in ipairs(words) do
+        if not main:find(word, 1, true)
+            -- "spiderman" also finds "Spider-Man"
+            and not (#word >= 5 and compact:find(word, 1, true))
+            and not fileHaystack(card):find(word, 1, true)
+        then
+            return false
+        end
+    end
+    return true
 end
 
 -- Group a mixed list of indexed file records (both manga and books) into unified Library Cards.

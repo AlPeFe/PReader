@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import sys
+import time
 import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +34,15 @@ def make_valid_cbz(label: str) -> bytes:
     return buf.getvalue()
 
 
+def make_big_cbz(label: str, size: int) -> bytes:
+    """Valid ZIP of roughly `size` bytes (stored, so the transfer really takes that long)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("0001.jpg", MINIMAL_JPEG + b"\x00" * max(0, size))
+        zf.writestr("meta.txt", f"Slow mock chapter: {label}\n".encode("utf-8"))
+    return buf.getvalue()
+
+
 def make_valid_pdf(label: str) -> bytes:
     return (
         f"%PDF-1.4\n% Mock Komga PDF {label}\n"
@@ -52,6 +62,11 @@ class MockKomgaState:
         self.file_request_counts = {}
         self.thumbnail_request_counts = {}
         self.page_requests = []
+        self.requests = []         # "METHOD /path" of every API call, in order
+        self.progress_writes = []  # every PATCH/DELETE of a chapter's read progress
+        self.slow_files = {}       # book id -> seconds its file takes to arrive
+        self.plain_pages = set()   # books whose pages are all JPEG (no conversion needed)
+        self.failures = []         # {"match": path fragment, "code": int, "times": int}
         self.last_headers = {}
         self.required_cf_id = None
         self.required_cf_secret = None
@@ -329,7 +344,33 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+    def _send_slowly(self, content_type: str, data: bytes, seconds: float, chunks: int = 24):
+        """Real slow transfer: the same socket stays open and delivers a piece every now and then."""
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        step = max(1, -(-len(data) // chunks))
+        try:
+            for start in range(0, len(data), step):
+                self.wfile.write(data[start:start + step])
+                self.wfile.flush()
+                time.sleep(seconds / chunks)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client cancelled the download
+
+    def _maybe_fail(self, path: str) -> bool:
+        for failure in STATE.failures:
+            if failure["times"] > 0 and failure["match"] in path:
+                failure["times"] -= 1
+                self._send_json(failure["code"], {"error": "Simulated failure"})
+                return True
+        return False
+
     def _check_api_key(self) -> bool:
+        path = urllib.parse.urlparse(self.path).path
+        STATE.requests.append(f"{self.command} {path}")
         # Record headers for E2E verification (including CF-Access-Client-Id / Secret)
         STATE.last_headers = {k.lower(): v for k, v in self.headers.items()}
         if STATE.required_cf_id or STATE.required_cf_secret:
@@ -339,7 +380,7 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_json(403, {"error": "Cloudflare Access denied"})
                 return False
         if self.headers.get("X-API-Key") == MOCK_TOKEN:
-            return True
+            return not self._maybe_fail(path)
         self._send_json(401, {"error": "Unauthorized"})
         return False
 
@@ -395,6 +436,8 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 "file_request_counts": STATE.file_request_counts,
                 "thumbnail_request_counts": STATE.thumbnail_request_counts,
                 "page_requests": STATE.page_requests,
+                "requests": STATE.requests,
+                "progress_writes": STATE.progress_writes,
                 "last_headers": STATE.last_headers,
             })
             return
@@ -535,6 +578,9 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                     self._send_json(503, {"error": "Transient server busy"})
                     return
                 payload = STATE.book_files[bid]
+                if bid in STATE.slow_files:
+                    self._send_slowly(book["media"]["mediaType"], payload, STATE.slow_files[bid])
+                    return
                 self._send_bytes(200, book["media"]["mediaType"], payload)
                 return
             if parts[1] == "thumbnail":
@@ -543,6 +589,12 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, "image/jpeg", MINIMAL_JPEG)
                 return
             if parts[1] == "pages":
+                if len(parts) == 2 and bid in STATE.plain_pages:
+                    self._send_json(200, [
+                        {"number": n, "fileName": f"{n:03d}.jpg", "mediaType": "image/jpeg", "width": 1072, "height": 1448}
+                        for n in range(1, book["media"]["pagesCount"] + 1)
+                    ])
+                    return
                 if len(parts) == 2:
                     self._send_json(200, [
                         {"number": 1, "fileName": "001.jpg", "mediaType": "image/jpeg", "width": 1072, "height": 1448},
@@ -570,6 +622,21 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
 
         if path == "/__mock/reset":
             STATE.reset()
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/__mock/clear_log":
+            STATE.requests = []
+            STATE.progress_writes = []
+            STATE.page_requests = []
+            self._send_json(200, {"ok": True})
+            return
+
+        if path == "/__mock/fail":
+            body = self._read_json_body()
+            STATE.failures.append({
+                "match": body["match"], "code": int(body.get("code", 500)), "times": int(body.get("times", 1)),
+            })
             self._send_json(200, {"ok": True})
             return
 
@@ -622,7 +689,13 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
             num = str(body.get("number", "99"))
             sort_num = float(body.get("sort", 99))
             title = body.get("title", f"Chapter {num}")
-            payload = make_valid_cbz(f"{series['name']} {num}")
+            label = f"{series['name']} {num}"
+            payload = make_big_cbz(label, int(body["size"])) if body.get("size") else make_valid_cbz(label)
+            # Slow chapters are made of plain JPEG pages, so the file itself is downloaded (no conversion).
+            if body.get("plain") or body.get("slow_seconds"):
+                STATE.plain_pages.add(bid)
+            if body.get("slow_seconds"):
+                STATE.slow_files[bid] = float(body["slow_seconds"])
             STATE.books[bid] = {
                 "id": bid,
                 "seriesId": sid,
@@ -709,6 +782,7 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
             page = int(body.get("page") or book["media"]["pagesCount"] or 1)
             completed = bool(body.get("completed", False))
+            STATE.progress_writes.append({"method": "PATCH", "bookId": bid, "page": page, "completed": completed})
             book["readProgress"] = {
                 "page": page,
                 "completed": completed,
@@ -732,6 +806,7 @@ class MockKomgaHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Book not found"})
                 return
             book["readProgress"] = None
+            STATE.progress_writes.append({"method": "DELETE", "bookId": bid})
             self._send_empty(204)
             return
 

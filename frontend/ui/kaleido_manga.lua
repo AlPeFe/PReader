@@ -46,6 +46,10 @@ local KaleidoManga = {
     DEFAULT_SCREENTONE_DIFF_THRESHOLD = 28,
     DEFAULT_SCREENTONE_RATIO_THRESHOLD = 0.015,
     DEFAULT_SATURATION_BOOST = 1.28,
+    -- What passes for aged paper: a bright, warm (R >= G >= B) and not too vivid background
+    PAPER_LUMA_MIN = 140,
+    PAPER_CHROMA_MIN = 8,
+    PAPER_CHROMA_MAX = 80,
     DEFAULT_SPREAD_THRESHOLD = 1.15,
     DEFAULT_WEBTOON_RATIO = 2.1,
     DEFAULT_WEBTOON_MIN_PAGE_RATIO = 0.6,
@@ -162,8 +166,86 @@ local function checkScreentoneBlock(p00, p01, p10, p11, diff_thresh)
     return h_diff >= diff_thresh and v_diff >= diff_thresh
 end
 
+--- Estimate the background tint of aged/yellowed paper from the dominant bright tone of a page.
+-- Uses the most common bright tone rather than the absolute brightest pixels, so that a pure white scanner border
+-- around a yellowed page doesn't hide the paper tint.
+-- Returns nil for neutral paper, and for anything that doesn't look like paper (dark, cold or vivid backgrounds).
+-- @treturn number|nil paper_r
+-- @treturn number paper_g
+-- @treturn number paper_b
+local function estimatePaperTint(data, base, w, h, stride, bpp, r_off, g_off, b_off)
+    local step = max(1, floor(min(w, h) / 64))
+    local count, sum_r, sum_g, sum_b = {}, {}, {}, {}
+    for i = 0, 255 do
+        count[i], sum_r[i], sum_g[i], sum_b[i] = 0, 0, 0, 0
+    end
+    for y = 0, h - 1, step do
+        local row = base + y * stride
+        for x = 0, w - 1, step do
+            local idx = row + x * bpp
+            local r = data[idx + r_off] or 0
+            local g = data[idx + g_off] or 0
+            local b = data[idx + b_off] or 0
+            local luma = rshift(77 * r + 150 * g + 29 * b + 128, 8)
+            count[luma] = count[luma] + 1
+            sum_r[luma] = sum_r[luma] + r
+            sum_g[luma] = sum_g[luma] + g
+            sum_b[luma] = sum_b[luma] + b
+        end
+    end
+
+    -- Find the most populated 9-level luma window among bright tones
+    local best_n, best_luma = 0, nil
+    for luma = KaleidoManga.PAPER_LUMA_MIN, 255 do
+        local n = 0
+        for i = luma - 4, min(255, luma + 4) do
+            n = n + count[i]
+        end
+        if n > best_n then
+            best_n, best_luma = n, luma
+        end
+    end
+    if not best_luma then
+        return nil
+    end
+    local r, g, b = 0, 0, 0
+    for i = best_luma - 4, min(255, best_luma + 4) do
+        r, g, b = r + sum_r[i], g + sum_g[i], b + sum_b[i]
+    end
+    r, g, b = r / best_n, g / best_n, b / best_n
+
+    local chroma = r - b
+    if r < g - 3 or g < b - 3
+            or chroma < KaleidoManga.PAPER_CHROMA_MIN or chroma > KaleidoManga.PAPER_CHROMA_MAX then
+        return nil
+    end
+    return r, g, b
+end
+
+--- Decide whether a pixel with noticeable raw chroma is merely ink or stain on tinted paper, rather than actual color.
+local function isPaperTinted(r, g, b, paper_r, paper_g, paper_b, tol)
+    -- Relative to the paper: neutral ink gets multiplied by the paper tint, so divide it back out.
+    local paper_luma = 0.299 * paper_r + 0.587 * paper_g + 0.114 * paper_b
+    local nr = r * paper_luma / paper_r
+    local ng = g * paper_luma / paper_g
+    local nb = b * paper_luma / paper_b
+    if abs(nr - ng) <= tol and abs(nr - nb) <= tol and abs(ng - nb) <= tol then
+        return true
+    end
+    -- Browned ink and darker page edges are further from neutral, but keep the warm hue of the paper.
+    if r < g or g < b then
+        return false
+    end
+    local chroma, paper_chroma = r - b, paper_r - paper_b
+    if chroma <= paper_chroma + tol / 2 then
+        return true
+    end
+    return chroma <= 2 * paper_chroma + tol / 2
+        and abs((g - b) / chroma - (paper_g - paper_b) / paper_chroma) < 0.2
+end
+
 --- Fast stride-sampled FFI pixel analyzer for Kaleido 3 pages.
--- Detects color pages (ignoring JPEG chroma noise), dark splash pages,
+-- Detects color pages (ignoring JPEG chroma noise and yellowed paper), dark splash pages,
 -- and fine manga halftones/screentones that trigger Kaleido 3 rainbow moire.
 -- @tparam BlitBuffer bb
 -- @tparam table|nil opts
@@ -217,6 +299,7 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
     local dark_pixels = 0
     local screentone_blocks = 0
     local luma_sum = 0
+    local paper_r, paper_g, paper_b
 
     local y_limit = (h >= 2) and (h - 2) or 0
     local x_limit = (w >= 2) and (w - 2) or 0
@@ -251,6 +334,7 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
             local r_off = is_bgr and 2 or 0
             local g_off = 1
             local b_off = is_bgr and 0 or 2
+            paper_r, paper_g, paper_b = estimatePaperTint(ptr, 0, w, h, stride, bpp, r_off, g_off, b_off)
 
             for y = 0, y_limit, step do
                 local row0 = y * stride
@@ -269,7 +353,8 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
                     if d2 < 0 then d2 = -d2 end
                     local d3 = g00 - b00
                     if d3 < 0 then d3 = -d3 end
-                    if d1 > color_tol or d2 > color_tol or d3 > color_tol then
+                    if (d1 > color_tol or d2 > color_tol or d3 > color_tol)
+                            and not (paper_r and isPaperTinted(r00, g00, b00, paper_r, paper_g, paper_b, color_tol)) then
                         color_pixels = color_pixels + 1
                     end
 
@@ -325,6 +410,7 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
             local r_off = is_bgr and 2 or 0
             local g_off = 1
             local b_off = is_bgr and 0 or 2
+            paper_r, paper_g, paper_b = estimatePaperTint(data, base, w, h, stride, bpp, r_off, g_off, b_off)
 
             for y = 0, y_limit, step do
                 local row0 = y * stride + base
@@ -337,7 +423,8 @@ function KaleidoManga.analyzeBlitBuffer(bb, opts)
 
                     sampled = sampled + 1
 
-                    if abs(r00 - g00) > color_tol or abs(r00 - b00) > color_tol or abs(g00 - b00) > color_tol then
+                    if (abs(r00 - g00) > color_tol or abs(r00 - b00) > color_tol or abs(g00 - b00) > color_tol)
+                            and not (paper_r and isPaperTinted(r00, g00, b00, paper_r, paper_g, paper_b, color_tol)) then
                         color_pixels = color_pixels + 1
                     end
 
@@ -792,10 +879,14 @@ function KaleidoManga.shouldForceFullRefresh(prev_meta, curr_meta, opts)
     local dark_curr_thresh = opts.dark_exit_curr_threshold or KaleidoManga.DEFAULT_DARK_EXIT_CURR
 
     if curr_meta.is_colored then
-        return true, "color_enter"
+        if not prev_meta or not prev_meta.is_colored then
+            return true, "color_enter"
+        end
+        -- Consecutive color pages: leave it to the regular full_refresh_count
+        return false, nil
     end
 
-    if prev_meta and prev_meta.is_colored and not curr_meta.is_colored then
+    if prev_meta and prev_meta.is_colored then
         return true, "color_exit"
     end
 
@@ -890,6 +981,18 @@ function KaleidoManga.isDoubleSpread(page_w, page_h, screen_w, screen_h, thresho
         return false
     end
     return (screen_h > screen_w) and KaleidoManga.isWideSpreadPage(page_w, page_h, threshold)
+end
+
+--- Compute the zoom of a split double-page spread.
+-- Fits the full height, unless that would make the page wider than two screens:
+-- the two halves would then no longer meet, and the center of the spread would never be shown.
+-- @tparam number page_w
+-- @tparam number page_h
+-- @tparam number view_w
+-- @tparam number view_h
+-- @treturn number zoom
+function KaleidoManga.getSpreadSplitZoom(page_w, page_h, view_w, view_h)
+    return min(view_h / page_h, 2 * view_w / page_w)
 end
 
 --- Format concise spread half indicator badge for RTL or LTR reading order.

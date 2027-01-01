@@ -2,6 +2,8 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 -- PReader Visual Cover Library ("Biblioteca Visual") — Comprehensive Stress, Accuracy & Security Suite
 -- Runs standalone under plain `luajit`: `luajit PReader/spec/preader/test_library.lua PReader`
+-- When a desktop KOReader runtime is available ($PREADER_RUNTIME, or ../build_cache/linux_runtime/lib/koreader)
+-- the last test runs this same file inside it (`--runtime`), with the real SQLite, MuPDF and widgets.
 
 local ffi = require("ffi")
 
@@ -13,13 +15,16 @@ if not repo_root or repo_root == "" then
     if repo_root == script_dir then repo_root = "." end
 end
 
+local IN_RUNTIME = arg[2] == "--runtime"
+if IN_RUNTIME then require("setupkoenv") end
+
 local plugin_root = repo_root .. "/plugins/library.koplugin"
 package.path = plugin_root .. "/?.lua;" .. package.path
 
 --------------------------------------------------------------------------------
 -- Minimal POSIX FFI `lfs` shim for real filesystem tests under standalone LuaJIT
 --------------------------------------------------------------------------------
-ffi.cdef[[
+if not IN_RUNTIME then ffi.cdef[[
     typedef unsigned long mode_t;
     int mkdir(const char *pathname, mode_t mode);
     typedef struct DIR DIR;
@@ -34,7 +39,7 @@ ffi.cdef[[
     struct dirent *readdir(DIR *dirp);
     int closedir(DIR *dirp);
     char *realpath(const char *path, char *resolved_path);
-]]
+]] end
 
 local C = ffi.C
 local fake_mtimes = {}
@@ -83,9 +88,11 @@ local function makeLfsShim()
     return lfs
 end
 
-package.preload["libs/libkoreader-lfs"] = makeLfsShim
-package.preload["lfs"] = makeLfsShim
-package.loaded["gettext"] = function(s) return s end
+if not IN_RUNTIME then
+    package.preload["libs/libkoreader-lfs"] = makeLfsShim
+    package.preload["lfs"] = makeLfsShim
+    package.loaded["gettext"] = function(s) return s end
+end
 
 --------------------------------------------------------------------------------
 -- Minimal Stored-ZIP Builder (pure Lua, creates genuine valid CBZ/EPUB archives)
@@ -183,6 +190,34 @@ local function test(name, fn)
     end
 end
 
+local tmp_count, tmp_dirs = 0, {}
+local function finish()
+    for _, dir in ipairs(tmp_dirs) do os.execute("rm -rf " .. dir) end
+    print(string.format("\nVisual Cover Library Test Summary: %d passed, %d failed", passed, failed))
+    os.exit(failed > 0 and 1 or 0)
+end
+
+local function tmpDir(name)
+    tmp_count = tmp_count + 1
+    local dir = string.format("/tmp/preader_lib_%s_%d_%d_%d", name, os.time(), math.floor(os.clock() * 1e6), tmp_count)
+    PathUtil.ensureDir(dir)
+    tmp_dirs[#tmp_dirs + 1] = dir
+    return dir
+end
+
+local function writeFile(path, data)
+    PathUtil.ensureDir((PathUtil.splitPath(path)))
+    local fh = assert(io.open(path, "wb"))
+    fh:write(data)
+    fh:close()
+end
+
+local function exists(path)
+    local fh = io.open(path, "rb")
+    if fh then fh:close() end
+    return fh ~= nil
+end
+
 local function assertEq(actual, expected, msg)
     if actual ~= expected then
         error(string.format("%s (expected %s, got %s)", msg or "mismatch", tostring(expected), tostring(actual)), 2)
@@ -223,6 +258,218 @@ local function makeBookFile(path, root_dir, extra)
     return rec
 end
 
+-- 40,000 files, most of them in 650 manga series
+local function makeHugeIndex(n)
+    local files = {}
+    for i = 1, n do
+        local is_book = i % 40 == 0
+        local series = i % 650
+        local path = is_book and string.format("/mnt/onboard/Libros/Autor %d/Libro ñ %d.epub", i % 300, i)
+            or string.format("/mnt/onboard/Manga/Serie %03d/Serie %03d Cap. %d.cbz", series, series, i)
+        files[path] = (is_book and makeBookFile or makeMangaFile)(path, nil, {
+            folder_kind = is_book and "books" or "manga", mtime = 1700000000 + i, size = 5000000000 + i,
+            percent_finished = (i % 7) / 10, status = i % 7 > 0 and "reading" or "new", last_open = i, pages = 200,
+            sdr_mtime = 0, meta_checked = 1,
+            author = is_book and "García \"Gabo\"\tMárquez\\" or nil,
+            comicinfo = i % 3 == 0 and not is_book and { series = "Serie", volume = 2, number = 10.5, title = "Tab\there" } or nil,
+        })
+    end
+    return files
+end
+
+local function checkHugeRoundTrip(backend)
+    local dir = tmpDir("huge")
+    local path = dir .. "/index"
+    local index = assert(LibraryIndex.open({ path = path, backend = backend }))
+    index:ensureLoaded()
+    local files = makeHugeIndex(40000)
+    index.data = { last_scan_at = 1700001234, files = files }
+    index._full = true
+    local t0 = os.clock()
+    assertEq(index:flush(), true, "flush")
+    local t1 = os.clock()
+    local reloaded = LibraryIndex.open({ path = path, backend = backend })
+    local data, err = reloaded:ensureLoaded()
+    local t2 = os.clock()
+    assertEq(err, nil, "load error")
+    assertEq(reloaded:getFileCount(), 40000, "all records are back")
+    assertEq(data.last_scan_at, 1700001234, "last_scan_at")
+    for p, rec in pairs(files) do
+        local got = data.files[p]
+        for k, v in pairs(rec) do
+            if k ~= "comicinfo" and got[k] ~= v then
+                error(string.format("%s of %s: expected %s, got %s", k, p, tostring(v), tostring(got[k])))
+            end
+        end
+        assertEq(type(got.size), "number", "plain Lua numbers")
+        if rec.comicinfo then
+            assertEq(got.comicinfo.number, 10.5, "ComicInfo number")
+            assertEq(got.comicinfo.title, "Tab here", "ComicInfo title without control characters")
+        else
+            assertEq(got.comicinfo, nil, "no ComicInfo")
+        end
+    end
+
+    -- A later session changes one record and removes another
+    local one, two = "/mnt/onboard/Manga/Serie 001/Serie 001 Cap. 1.cbz", "/mnt/onboard/Manga/Serie 002/Serie 002 Cap. 2.cbz"
+    assertEq(reloaded:refreshFileProgress(one, { percent = 0.42 }), true, "update one record")
+    reloaded:removeRecord(two)
+    local t3 = os.clock()
+    assertEq(reloaded:flush(), true, "incremental flush")
+    local t4 = os.clock()
+    local third = LibraryIndex.open({ path = path, backend = backend })
+    assertEq(third:getRecord(one).percent_finished, 0.42, "changed record")
+    assertEq(third:getRecord(two), nil, "removed record")
+    assertEq(third:getFileCount(), 39999, "nothing else touched")
+    print(string.format("       [BENCH] 40,000 records (%s): save %.2f s, load %.2f s, save one change %.3f s",
+        backend, t1 - t0, t2 - t1, t4 - t3))
+    os.execute("rm -rf " .. dir)
+end
+
+--------------------------------------------------------------------------------
+-- Inside the KOReader runtime: SQLite, MuPDF/TurboJPEG and the real widgets
+--------------------------------------------------------------------------------
+if IN_RUNTIME then
+    G_defaults = require("luadefaults"):open()
+    G_reader_settings = require("luasettings"):open(require("datastorage"):getDataDir() .. "/settings.reader.lua")
+    -- Not through require("device"): some desktop distributions ship a `hwdetect` that looks like a Kobo
+    local Device = require("device/sdl/device")
+    package.loaded["device"] = Device
+    Device:init()
+    require("document/canvascontext"):init(Device)
+    local Blitbuffer = require("ffi/blitbuffer")
+    local UIManager = require("ui/uimanager")
+    local Screen = Device.screen
+
+    -- A 1600x2400 page: blue, with a red band in the middle
+    local function bigJpeg(path)
+        local bb = Blitbuffer.new(1600, 2400, Blitbuffer.TYPE_BBRGB32)
+        bb:paintRectRGB32(0, 0, 1600, 2400, Blitbuffer.ColorRGB32(20, 40, 200, 0xFF))
+        bb:paintRectRGB32(0, 800, 1600, 800, Blitbuffer.ColorRGB32(200, 30, 30, 0xFF))
+        assert(bb:writeToFile(path, "jpg", 90))
+        bb:free()
+        local fh = assert(io.open(path, "rb"))
+        local data = fh:read("*a")
+        fh:close()
+        return data
+    end
+
+    test("Runtime: SQLite index saves and loads 40,000 records", function() checkHugeRoundTrip("sqlite") end)
+
+    test("Runtime: a damaged SQLite index is reported, set aside and rebuilt", function()
+        local dir = tmpDir("baddb")
+        writeFile(dir .. "/index", "SQLite format 3\0" .. string.rep("garbage", 500))
+        local index = LibraryIndex.open({ path = dir .. "/index", backend = "sqlite" })
+        local data, err = index:ensureLoaded()
+        assert(err, "the error is returned")
+        assertEq(next(data.files), nil, "starts empty")
+        assert(exists(dir .. "/index.bad"), "damaged file kept aside")
+        index:putRecord(makeBookFile("/x/a.epub"))
+        assertEq(index:flush(), true, "works again")
+        assertEq(LibraryIndex.open({ path = dir .. "/index", backend = "sqlite" }):getFileCount(), 1, "rebuilt")
+        os.execute("rm -rf " .. dir)
+    end)
+
+    test("Runtime: a 1600x2400 CBZ cover is scaled, rendered and never enters ImageWidget's cache", function()
+        local dir = tmpDir("bigcover")
+        local jpeg = bigJpeg(dir .. "/page.jpg")
+        writeStoredZip(dir .. "/One Piece Vol. 01.cbz", { { name = "001.jpg", data = jpeg } })
+        writeFile(dir .. "/Roto.cbz", "this is not a zip")
+        local cache = CoverCache.new({ covers_dir = dir .. "/covers" })
+        local cards = {
+            { type = "book", path = dir .. "/One Piece Vol. 01.cbz", title = "One Piece" },
+            { type = "book", path = dir .. "/Roto.cbz", title = "Roto" },
+        }
+        local entries, extractions = {}, 0
+        for i, card in ipairs(cards) do
+            entries[i] = {
+                title = card.title, text = card.title,
+                peek_cover = function() return cache:resolveCover(card, { cache_only = true }) end,
+                resolve_cover = function()
+                    extractions = extractions + 1
+                    return cache:resolveCover(card)
+                end,
+            }
+        end
+
+        local ImageWidget = require("ui/widget/imagewidget")
+        local cached_images = 0
+        local ImageCache
+        for i = 1, 60 do
+            local name, value = debug.getupvalue(ImageWidget._loadfile, i)
+            if name == "ImageCache" then ImageCache = value end
+        end
+        assert(ImageCache, "ImageWidget's cache")
+        local orig_insert = ImageCache.insert
+        ImageCache.insert = function(self, id, ...)
+            if tostring(id):find("covers", 1, true) then cached_images = cached_images + 1 end
+            return orig_insert(self, id, ...)
+        end
+
+        local LibraryGridMenu = require("lib_ui/grid_menu")
+        local menu = LibraryGridMenu:new{ title = "Test", item_table = entries }
+        UIManager:show(menu)
+        UIManager:forceRePaint()
+        local tile = menu.layout[1][1]
+        assertEq(tile.cover.has_image, false, "first paint shows a placeholder")
+        assertEq(extractions, 0, "nothing extracted while painting")
+        menu._cover_step()
+        assertEq(extractions, 1, "one cover per tick")
+        assertEq(tile.cover.has_image, true, "cover shown")
+        menu._cover_step()
+        assertEq(menu.layout[1][2].cover.has_image, false, "damaged file keeps its title placeholder")
+        assertEq(menu._cover_step, nil, "job finished")
+        UIManager:forceRePaint()
+
+        local w, h = ComicInfo.imageDimensions(assert(io.open(entries[1].cover_path, "rb")):read("*a"))
+        assertEq(w, 360, "thumbnail width")
+        assertEq(h, 540, "thumbnail height")
+        assertEq(cached_images, 0, "covers bypass the 8 MB image cache")
+        -- Crop to fill: the blue background reaches all four corners, and the middle is red
+        local dimen = tile.cover.dimen
+        for __, pos in ipairs({ { 4, 4 }, { dimen.w - 5, 4 }, { 4, dimen.h - 5 }, { dimen.w - 5, dimen.h - 5 } }) do
+            local color = Screen.bb:getPixel(dimen.x + pos[1], dimen.y + pos[2]):getColorRGB32()
+            assert(color.b > 150 and color.r < 80, "white band at " .. pos[1] .. "," .. pos[2])
+        end
+        local middle = Screen.bb:getPixel(dimen.x + math.floor(dimen.w / 2), dimen.y + math.floor(dimen.h / 2)):getColorRGB32()
+        assert(middle.r > 150 and middle.b < 80, "middle of the cover")
+
+        -- A broken file is not tried again, not even in the next session
+        menu:updateItems(1)
+        assertEq(menu._cover_step, nil, "nothing left to extract")
+        cache:flushIndex()
+        local __, pending = CoverCache.new({ covers_dir = dir .. "/covers" }):resolveCover(cards[2], { cache_only = true })
+        assertEq(pending, nil, "failure remembered on disk")
+
+        UIManager:close(menu)
+        ImageCache.insert = orig_insert
+        os.execute("rm -rf " .. dir)
+    end)
+
+    test("Runtime: an EPUB shows the cover declared in its OPF, not the publisher logo", function()
+        local dir = tmpDir("epubcover")
+        local jpeg = bigJpeg(dir .. "/page.jpg")
+        writeStoredZip(dir .. "/libro.epub", {
+            { name = "mimetype", data = "application/epub+zip" },
+            { name = "META-INF/container.xml", data = '<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0"><rootfiles><rootfile full-path="OPS/book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>' },
+            { name = "OPS/book.opf", data = '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Libro</dc:title><meta name="cover" content="img7"/></metadata><manifest><item id="img7" href="a/z.jpg" media-type="image/jpeg"/><item id="logo" href="cover_publisher_logo.jpg" media-type="image/jpeg"/><item id="t" href="t.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="t"/></spine></package>' },
+            { name = "OPS/cover_publisher_logo.jpg", data = "\255\216\255\224" .. string.rep("logo", 50) },
+            { name = "OPS/a/z.jpg", data = jpeg },
+            { name = "OPS/t.xhtml", data = '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>t</title></head><body><p>Hola</p></body></html>' },
+        })
+        local cache = CoverCache.new({ covers_dir = dir .. "/covers" })
+        local card = { type = "book", path = dir .. "/libro.epub" }
+        for __, opts in ipairs({ { force = true }, { force = true, skip_document_registry = true } }) do
+            local path = assert(cache:resolveCover(card, opts), "cover found")
+            local w, h = ComicInfo.imageDimensions(assert(io.open(path, "rb")):read("*a"))
+            assertEq(w .. "x" .. h, "360x540", "the declared cover")
+        end
+        os.execute("rm -rf " .. dir)
+    end)
+
+    finish()
+end
+
 --------------------------------------------------------------------------------
 -- 1. Multi-Folder Settings & Extension Classification
 --------------------------------------------------------------------------------
@@ -235,7 +482,7 @@ test("Settings: multi-folder add/update/remove & auto/books/manga classification
     }
     local s = Settings.open({ store = store })
     assertEq(s:get("grid_columns"), 3, "default grid_columns")
-    assertEq(s:get("grid_rows"), 3, "default grid_rows")
+    assertEq(s:get("grid_rows"), 2, "default grid_rows")
     assertEq(s:get("open_on_startup"), false, "default open_on_startup")
 
     assert(s:addFolder("/mnt/onboard/Libros", "books"))
@@ -499,7 +746,7 @@ end)
 -- 4. ComicInfo.xml & Safe Cover Extraction from Genuine CBZ Archive
 --------------------------------------------------------------------------------
 test("ComicInfo: reads ComicInfo.xml & extracts cover image safely while rejecting traversal entries", function()
-    local tmp_dir = "/tmp/preader_lib_zip_test_" .. tostring(os.time())
+    local tmp_dir = tmpDir("zip_test")
     PathUtil.ensureDir(tmp_dir)
     local cbz_path = tmp_dir .. "/weird_filename_999.cbz"
     local fake_jpg = "\255\216\255\224\000\016JFIF\000\001\001\000\000\001\000\001\000\000TESTJPEGDATA"
@@ -621,7 +868,7 @@ end)
 -- 6. Incremental Index Scan (Add / Skip / Modify / Prune) + DocSettings + Sandbox Security
 --------------------------------------------------------------------------------
 test("LibraryIndex: incremental scan (add/modify/delete) + DocSettings progress + Continue Reading", function()
-    local base_dir = "/tmp/preader_lib_scan_test_" .. tostring(os.time())
+    local base_dir = tmpDir("scan_test")
     local manga_dir = base_dir .. "/Manga/One Piece"
     local books_dir = base_dir .. "/Libros"
     local idx_path = base_dir .. "/preader_library_index.lua"
@@ -743,7 +990,7 @@ end)
 -- 7. Cover Cache Priority, LRU Eviction & Path Traversal Containment
 --------------------------------------------------------------------------------
 test("CoverCache: folder cover priority, CBZ extraction, LRU eviction & path traversal rejection", function()
-    local base = "/tmp/preader_lib_cover_test_" .. tostring(os.time())
+    local base = tmpDir("cover_test")
     local cache_dir = base .. "/preader_library_covers"
     local series_dir = base .. "/SeriesWithCover"
     PathUtil.ensureDir(cache_dir)
@@ -842,8 +1089,10 @@ local ALL_PLUGIN_FILES = {
     "lib_common/settings.lua",
     "lib_domain/comicinfo.lua",
     "lib_domain/series_grouper.lua",
+    "lib_storage/index_store.lua",
     "lib_storage/library_index.lua",
     "lib_storage/cover_cache.lua",
+    "lib_ui/components.lua",
     "lib_ui/grid_menu.lua",
     "lib_ui/series_view.lua",
     "lib_ui/settings_menu.lua",
@@ -909,336 +1158,895 @@ test("Static/Security: ZERO dofile(), NO top-level require('dispatcher'), & ALL 
     end
 end)
 
-test("PluginLoader boot simulation: main.lua loads, restores package.path, and initializes in FileManager & ReaderUI modes", function()
-    local saved_path = package.path
-    local stub_mods = {}
-    local function stub(name, mod)
-        stub_mods[name] = package.loaded[name]
-        package.loaded[name] = mod
-    end
-
-    local fake_screen = {
-        scaleBySize = function(_, n) return n end,
-        getWidth = function() return 1072 end,
-        getHeight = function() return 1448 end,
+test("Settings: default Libros/Manga folders, and a home folder fallback without loose text files", function()
+    local dir = tmpDir("folders")
+    local saved_defaults = Settings.DEFAULT_FOLDERS
+    Settings.DEFAULT_FOLDERS = {
+        { path = dir .. "/Libros", kind = "books", label = "Libros" },
+        { path = dir .. "/Manga", kind = "manga", label = "Manga" },
     }
-    local function makeWidgetClass()
-        local cls = {}
-        cls.__index = cls
-        function cls:extend(o)
-            o = o or {}
-            setmetatable(o, self)
-            o.__index = o
-            return o
-        end
-        function cls:new(o)
-            o = o or {}
-            setmetatable(o, self)
-            if o.init then o:init() end
-            return o
-        end
-        return cls
-    end
-    local registered_actions = {}
-    local next_ticks = {}
+    G_reader_settings = { readSetting = function(_, k) return k == "home_dir" and dir or nil end }
+    local ok, err = pcall(function()
+        local s = Settings.open({ store = {} })
+        writeFile(dir .. "/LICENSE.txt", "text")
+        writeFile(dir .. "/novela.epub", "epub")
+        local folders, fallback = s:getEffectiveFolders()
+        assertEq(#folders, 1, "home folder while the defaults do not exist")
+        assertEq(fallback, true, "fallback flag")
+        local index = LibraryIndex.open({ path = dir .. "/idx" })
+        assertEq(index:scanFolders(folders).total, 1, "loose .txt files are not books")
 
-    stub("device", { screen = fake_screen, home_dir = "/tmp" })
-    stub("ffi/blitbuffer", {
-        COLOR_WHITE = 1, COLOR_BLACK = 0, COLOR_GRAY = 2,
-        COLOR_LIGHT_GRAY = 3, COLOR_DARK_GRAY = 4, COLOR_GRAY_E = 5,
-    })
-    stub("ui/geometry", makeWidgetClass())
-    stub("ui/gesturerange", makeWidgetClass())
-    stub("ui/font", { getFace = function() return {} end })
-    stub("ui/uimanager", {
-        show = function() end,
-        close = function() end,
-        setDirty = function() end,
-        nextTick = function(_, fn) next_ticks[#next_ticks + 1] = fn end,
-    })
-    stub("ui/trapper", { wrap = function(_, fn) fn() end, info = function() end, clear = function() end })
-    stub("logger", { dbg = function() end, info = function() end, warn = function() end, err = function() end })
-    stub("dispatcher", {
-        registerAction = function(_, name, spec) registered_actions[name] = spec end,
-    })
-    stub("datastorage", {
-        getSettingsDir = function() return "/tmp/preader_boot_sim_settings" end,
-        getCacheDir = function() return "/tmp/preader_boot_sim_cache" end,
-        getDataDir = function() return "/tmp/preader_boot_sim_data" end,
-    })
-    stub("luasettings", {
-        open = function()
-            local store = {}
-            return {
-                readSetting = function(_, k) return store[k] end,
-                saveSetting = function(_, k, v) store[k] = v end,
-                flush = function() end,
-            }
-        end,
-    })
-    for _, wname in ipairs({
-        "ui/widget/container/widgetcontainer",
-        "ui/widget/container/centercontainer",
-        "ui/widget/container/framecontainer",
-        "ui/widget/container/inputcontainer",
-        "ui/widget/horizontalgroup",
-        "ui/widget/horizontalspan",
-        "ui/widget/verticalgroup",
-        "ui/widget/verticalspan",
-        "ui/widget/imagewidget",
-        "ui/widget/linewidget",
-        "ui/widget/menu",
-        "ui/widget/textboxwidget",
-        "ui/widget/textwidget",
-        "ui/widget/textviewer",
-        "ui/widget/button",
-        "ui/widget/buttondialog",
-        "ui/widget/confirmbox",
-        "ui/widget/infomessage",
-        "ui/widget/inputdialog",
-        "ui/widget/pathchooser",
-        "ui/widget/spinwidget",
-    }) do
-        stub(wname, makeWidgetClass())
-    end
-
-    -- Simulate exact PluginLoader behavior: prepend plugin_root, load main.lua, then RESTORE package.path!
-    package.path = plugin_root .. "/?.lua;" .. saved_path
-    local VisualLibrary = assert(loadfile(plugin_root .. "/main.lua"))()
-    package.path = saved_path
-
-    -- 1. FileManager mode (ui.document == nil, ui.file_chooser ~= nil)
-    local fm_menu_items = {}
-    local fm_plugin = VisualLibrary:new{
-        ui = {
-            file_chooser = {},
-            menu = {
-                registerToMainMenu = function(_, p) p:addToMainMenu(fm_menu_items) end,
-            },
-        },
-    }
-    assert(fm_menu_items.preader_library ~= nil, "Registered menu_items.preader_library in FileManager")
-    assert(type(fm_menu_items.preader_library.sub_item_table_func()) == "table", "Settings submenu builds cleanly after package.path restore")
-    assert(registered_actions.preader_open_library ~= nil, "Dispatcher registered preader_open_library")
-    assert(registered_actions.preader_scan_library ~= nil, "Dispatcher registered preader_scan_library")
-
-    -- 2. ReaderUI mode (ui.document ~= nil, ui.file_chooser == nil)
-    local rd_menu_items = {}
-    local rd_plugin = VisualLibrary:new{
-        ui = {
-            document = { file = "/tmp/nonexistent.cbz" },
-            menu = {
-                registerToMainMenu = function(_, p) p:addToMainMenu(rd_menu_items) end,
-            },
-        },
-    }
-    assert(rd_menu_items.preader_library ~= nil, "Registered menu_items.preader_library in ReaderUI")
-    rd_plugin:onCloseDocument() -- must not crash
-
-    -- Restore package.loaded
-    for k, prev in pairs(stub_mods) do
-        package.loaded[k] = prev
-    end
+        PathUtil.ensureDir(dir .. "/Libros"); PathUtil.ensureDir(dir .. "/Manga")
+        folders = s:getEffectiveFolders()
+        assertEq(#folders, 2, "both defaults preselected")
+        assertEq(folders[1].kind .. "," .. folders[2].kind, "books,manga", "with their type")
+        os.execute("rmdir " .. dir .. "/Libros")
+        folders, fallback = s:getEffectiveFolders()
+        assertEq(#folders .. "," .. folders[1].path, "1," .. dir, "only Manga (created by Komga): the books elsewhere stay")
+        assertEq(fallback, true, "fallback flag"); assertEq(#s:getVisibleFolders(), 0, "shown as the home folder")
+        PathUtil.ensureDir(dir .. "/Libros")
+        s:removeFolder(dir .. "/Libros"); s:removeFolder(dir .. "/Manga")
+        assertEq(#s:getEffectiveFolders(), 0, "removing them is respected")
+    end)
+    Settings.DEFAULT_FOLDERS = saved_defaults
+    G_reader_settings = nil
+    os.execute("rm -rf " .. dir)
+    assert(ok, err)
 end)
 
-test("Multi-page covers: LibraryGridMenu resolves & displays covers across Page 1, Page 2, Page 3 (Grid & List) without re-extracting on flip-back", function()
-    local saved_path = package.path
-    local stub_mods = {}
-    local function stub(name, mod)
-        stub_mods[name] = package.loaded[name]
-        package.loaded[name] = mod
+test("Search: every word, any order, no accents or hyphens, never the library folders", function()
+    local index = LibraryIndex.open({ path = tmpDir("search") .. "/idx" })
+    local root = "/mnt/onboard/Manga"
+    index:putRecord(makeMangaFile(root .. "/Super no Ura de Yani Sū Futari/Capítulo_ 5_d7b316.cbz", root))
+    index:putRecord(makeMangaFile(root .. "/Spider-Man/Spider-Man 01.cbz", root))
+    index:putRecord(makeMangaFile(root .. "/Berserk/Berserk Vol. 01.cbz", root,
+        { comicinfo = { series = "Berserk", writer = "Kentarō Miura", title = "El espadachín negro" } }))
+    index:putRecord(makeBookFile("/mnt/onboard/Libros/Terror/It.epub", nil, { author = "Stephen King" }))
+    index:putRecord(makeBookFile("/mnt/onboard/Libros/cien.epub", nil, { title = "Cien años de soledad", author = "Gabriel García Márquez" }))
+    local function search(query)
+        local titles = {}
+        for i, card in ipairs(index:queryCards({ search = query, sort_by = "title" })) do titles[i] = card.title end
+        return table.concat(titles, "|")
     end
+    assertEq(search("futari YANI su"), "Super no Ura de Yani Sū Futari", "all words in any order")
+    assertEq(search("spider man"), "Spider-Man", "hyphen as space")
+    assertEq(search("spiderman"), "Spider-Man", "no separator at all")
+    assertEq(search("miura kentaro"), "Berserk", "author")
+    assertEq(search("espadachin"), "Berserk", "chapter title")
+    assertEq(search("garcia anos"), "Cien años de soledad", "title and author together")
+    assertEq(search("king terror"), "It", "author and immediate folder")
+    assertEq(search("berserk futari"), "", "every word must match")
+    assertEq(search("manga"), "", "the library folder does not match everything")
+    assertEq(search("libros"), "", "nor does /Libros")
+    assertEq(search("onboard"), "", "nor does the full path")
+    assertEq(#index:queryCards({ search = " -- " }), 5, "nothing to search for: no filter")
+end)
 
-    local fake_screen = {
-        scaleBySize = function(_, n) return n end,
-        getWidth = function() return 1072 end,
-        getHeight = function() return 1448 end,
-    }
-    local function makeWidgetClass()
-        local cls = {}
-        cls.__index = cls
-        function cls:extend(o)
-            o = o or {}
-            setmetatable(o, self)
-            o.__index = o
-            return o
+test("Continue Reading: follows the last opened chapter and never jumps back", function()
+    local function pick(states)
+        local files = {}
+        for i, st in ipairs(states) do
+            files[i] = makeMangaFile(string.format("/m/Serie/Serie Cap. %d.cbz", i), "/m",
+                { percent_finished = st[1], status = st[1] == 1 and "complete" or st[1] > 0 and "reading" or "new", last_open = st[2] })
         end
-        function cls:new(o)
-            o = o or {}
-            setmetatable(o, self)
-            if o.init then o:init() end
-            return o
-        end
-        function cls:getSize() return { w = self.w or 100, h = self.h or 40 } end
-        function cls:copy() return { w = self.w or 1072, h = self.h or 1448, combine = function(a) return a end } end
-        function cls:clear()
-            for i = #self, 1, -1 do self[i] = nil end
-        end
-        function cls:resetLayout() end
-        function cls:updatePageInfo() end
-        return cls
+        local __, series = SeriesGrouper.group(files)
+        return series[1].continue_item.order.chapter
     end
+    assertEq(pick({ { 0, 0 }, { 0, 0 } }), 1, "unread series: first chapter")
+    assertEq(pick({ { 0.3, 100 }, { 1, 200 }, { 0.5, 300 }, { 0, 0 } }), 3, "last opened, although chapter 1 is half read")
+    assertEq(pick({ { 0.3, 100 }, { 1, 200 }, { 1, 300 }, { 0, 0 }, { 0, 0 } }), 4, "last one finished: next unread")
+    assertEq(pick({ { 0, 0 }, { 0, 0 }, { 1, 300 }, { 1, 100 }, { 0, 0 } }), 5, "skips chapters already read")
+    assertEq(pick({ { 0, 0 }, { 1, 300 } }), 1, "nothing left after it: first unread")
+    assertEq(pick({ { 1, 100 }, { 1, 300 } }), 1, "all read: start again")
+end)
 
-    local rendered_cover_files = {}
-    local ImageWidgetStub = makeWidgetClass()
-    function ImageWidgetStub:init()
-        rendered_cover_files[#rendered_cover_files + 1] = self.file
-    end
+test("LibraryIndex: 40,000 records survive a save and load without LuaJIT's 65536 constants limit", function()
+    checkHugeRoundTrip("text")
+end)
 
-    stub("device", { screen = fake_screen, home_dir = "/tmp" })
-    stub("ffi/blitbuffer", {
-        COLOR_WHITE = 1, COLOR_BLACK = 0, COLOR_GRAY = 2,
-        COLOR_LIGHT_GRAY = 3, COLOR_DARK_GRAY = 4, COLOR_GRAY_E = 5,
+test("LibraryIndex: reports damaged files and imports the old Lua index once", function()
+    local dir = tmpDir("damaged")
+    local path = dir .. "/idx"
+    local index = LibraryIndex.open({ path = path, backend = "text" })
+    index:putRecord(makeBookFile("/b/uno.epub")); index:putRecord(makeBookFile("/b/dos\twith tab\nand line.epub"))
+    index:flush()
+    assert(LibraryIndex.open({ path = path, backend = "text" }):getRecord("/b/dos\twith tab\nand line.epub"), "escaped paths")
+    local data = assert(io.open(path, "rb")):read("*a")
+    writeFile(path, data:sub(1, -20))
+    local __, err = LibraryIndex.open({ path = path, backend = "text" }):ensureLoaded()
+    assert(tostring(err):find("1 of 2", 1, true), "truncated file reported: " .. tostring(err))
+    writeFile(path, "return { os.exit(1) }")
+    __, err = LibraryIndex.open({ path = path, backend = "text" }):ensureLoaded()
+    assert(err, "unknown format reported")
+    assert(exists(path .. ".bad"), "and set aside")
+
+    local legacy = dir .. "/preader_library_index.lua"
+    writeFile(legacy, 'return { last_scan_at = 5, files = { ["/b/a.epub"] = { path = "/b/a.epub", filename = "a.epub", ext = "epub", kind = "books", percent_finished = 0.5 } } }')
+    index = LibraryIndex.open({ path = path, backend = "text", legacy_path = legacy })
+    assertEq(index:getRecord("/b/a.epub").percent_finished, 0.5, "imported")
+    index:flush()
+    assertEq(exists(legacy), false, "old file removed after saving the new one")
+    assertEq(LibraryIndex.open({ path = path, backend = "text" }):getFileCount(), 1, "saved in the new format")
+    os.execute("rm -rf " .. dir)
+end)
+
+test("LibraryIndex: scan yields per entry, can be cancelled without pruning, and reads EPUB metadata", function()
+    local dir = tmpDir("yield")
+    for i = 1, 5 do writeFile(string.format("%s/lib/Serie/Serie %d.cbz", dir, i), "x") end
+    writeStoredZip(dir .. "/lib/x.epub", {
+        { name = "META-INF/container.xml", data = '<container><rootfiles><rootfile full-path="b.opf"/></rootfiles></container>' },
+        { name = "b.opf", data = "<package><metadata><dc:title>Pedro P&#225;ramo</dc:title><dc:creator>Juan Rulfo</dc:creator></metadata></package>" },
     })
-    stub("ui/geometry", makeWidgetClass())
-    stub("ui/gesturerange", makeWidgetClass())
-    stub("ui/font", { getFace = function() return {} end })
-    stub("ui/uimanager", { show = function() end, close = function() end, setDirty = function() end })
-    for _, wname in ipairs({
-        "ui/widget/container/widgetcontainer",
-        "ui/widget/container/centercontainer",
-        "ui/widget/container/framecontainer",
-        "ui/widget/container/inputcontainer",
-        "ui/widget/horizontalgroup",
-        "ui/widget/horizontalspan",
-        "ui/widget/verticalgroup",
-        "ui/widget/verticalspan",
-        "ui/widget/linewidget",
-        "ui/widget/menu",
-        "ui/widget/textboxwidget",
-        "ui/widget/textwidget",
-    }) do
-        stub(wname, makeWidgetClass())
-    end
-    stub("ui/widget/imagewidget", ImageWidgetStub)
+    local folders = { { path = dir .. "/lib", kind = "auto" } }
+    local index = LibraryIndex.open({ path = dir .. "/idx" })
+    local co, yields = coroutine.create(function()
+        return index:scanFolders(folders, { yield = function() coroutine.yield() end })
+    end), 0
+    local ok, stats
+    repeat
+        ok, stats = coroutine.resume(co)
+        assert(ok, stats)
+        yields = yields + 1
+    until coroutine.status(co) == "dead"
+    assert(yields >= 6, "yields at every entry")
+    assertEq(stats.added, 6, "all files found")
+    assertEq(stats.changed, true, "reports changes")
+    assertEq(index:getRecord(dir .. "/lib/x.epub").title, "Pedro Páramo", "EPUB title")
+    assertEq(index:getRecord(dir .. "/lib/x.epub").author, "Juan Rulfo", "EPUB author")
 
-    -- Create 21 genuine CBZ series files (3 grid pages at 3x3 = 9 + 9 + 3)
-    local base_dir = "/tmp/preader_lib_multipage_test_" .. tostring(os.time())
-    local manga_dir = base_dir .. "/Manga"
-    local covers_dir = base_dir .. "/covers"
-    PathUtil.ensureDir(manga_dir)
-    PathUtil.ensureDir(covers_dir)
+    local calls = 0
+    stats = index:scanFolders(folders, { yield = function() calls = calls + 1; return calls < 2 end })
+    assertEq(stats.cancelled, true, "cancelled")
+    assertEq(index:getFileCount(), 6, "a cancelled scan forgets nothing")
+    assertEq(index:scanFolders(folders).changed, false, "nothing changed, nothing to repaint")
+    os.execute("rm -rf " .. dir)
+end)
 
-    local fake_jpg = "\255\216\255\224\000\016JFIF\000\001\001\000\000\001\000\001\000\000"
-    local cache = CoverCache.new({ covers_dir = covers_dir, max_mb = 16, max_files = 100 })
-    local resolve_calls = {}
-    local item_table = {}
-    local created_paths = {}
+test("LibraryIndex: live progress updates the card in place, and the next scan reads the .sdr", function()
+    local dir = tmpDir("live")
+    local file = dir .. "/lib/Serie/Serie 1.cbz"
+    writeFile(file, "x"); writeFile(dir .. "/lib/Serie/Serie 2.cbz", "x")
+    local sdr = {}
+    local ds = {
+        hasSidecarFile = function(_, p) return sdr[p] ~= nil end,
+        open = function(_, p) return { readSetting = function(_, k) return sdr[p][k] end } end,
+    }
+    local index = LibraryIndex.open({ path = dir .. "/idx", doc_settings = ds })
+    index:scanFolders({ { path = dir .. "/lib", kind = "manga" } })
+    local card = index:queryCards({})[1]
+    sdr[file] = { percent_finished = 0.1 } -- what the previous session left on disk
+    index:refreshFileProgress(file, { percent = 0.6, status = "reading", pages = 20 })
+    assertEq(index:getRecord(file).percent_finished, 0.6, "live value, not the one on disk")
+    assertEq(index:queryCards({})[1], card, "same card, no regrouping")
+    assertEq(card.status, "reading", "card updated")
+    assert(math.abs(card.progress_ratio - 0.3) < 1e-9, "series progress")
+    index:refreshFileProgress(file, { percent = 1 })
+    assertEq(card.completed_count, 1, "finished")
+    assertEq(card.continue_item.filename, "Serie 2.cbz", "next chapter")
+    index:flush()
 
-    for i = 1, 21 do
-        local sdir = string.format("%s/Series %02d", manga_dir, i)
-        PathUtil.ensureDir(sdir)
-        local cbz = string.format("%s/Cap 01.cbz", sdir)
-        writeStoredZip(cbz, {
-            { name = "001.jpg", data = fake_jpg .. string.format("SERIES_%02d", i) },
-        })
-        created_paths[#created_paths + 1] = cbz
+    sdr[file] = { percent_finished = 0.8 }
+    -- The index is not loaded when a book opened elsewhere is closed
+    local other = LibraryIndex.open({ path = dir .. "/idx", doc_settings = ds })
+    assertEq(other:refreshFileProgress("/not/in/library.epub", { percent = 1 }), false, "unknown file")
+    other:scanFolders({ { path = dir .. "/lib", kind = "manga" } })
+    assertEq(other:getRecord(file).percent_finished, 0.8, "the scan takes over from the .sdr")
+    os.execute("rm -rf " .. dir)
+end)
 
-        local card = {
-            type = "series",
-            id = string.format("series_%02d", i),
-            title = string.format("Series %02d", i),
-            primary_dir = sdir,
-            representative_path = cbz,
-            format_badge = "MANGA",
-        }
-        resolve_calls[i] = 0
-        item_table[i] = {
-            text = card.title,
-            title = card.title,
-            format_badge = "MANGA",
-            resolve_cover = function()
-                resolve_calls[i] = resolve_calls[i] + 1
-                return cache:resolveCover(card, { skip_document_registry = true })
+--------------------------------------------------------------------------------
+-- Covers, with an injected renderer
+--------------------------------------------------------------------------------
+-- PNG header is enough: the fake renderer only needs the dimensions
+local function fakePng(w, h, extra)
+    local function be32(n) return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256) end
+    return "\137PNG\r\n\026\n" .. be32(13) .. "IHDR" .. be32(w) .. be32(h) .. "\8\2\0\0\0" .. (extra or "")
+end
+
+local function fakeRenderer(log)
+    local function bitmap(w, h)
+        return {
+            getWidth = function() return w end, getHeight = function() return h end,
+            free = function() log.alive = log.alive - 1 end,
+            writeToFile = function(_, path)
+                log.written = w .. "x" .. h
+                writeFile(path, fakePng(w, h))
+                return true
             end,
         }
     end
-
-    -- Load LibraryGridMenu fresh under stubs
-    local prev_gm = package.loaded["lib_ui/grid_menu"]
-    package.loaded["lib_ui/grid_menu"] = nil
-    package.path = plugin_root .. "/?.lua;" .. saved_path
-    local LibraryGridMenu = require("lib_ui/grid_menu")
-    package.path = saved_path
-
-    local menu = LibraryGridMenu:new{
-        item_table = item_table,
-        view_mode = "grid",
-        columns = 3,
-        grid_rows = 3,
-        list_rows = 7,
-        page = 1,
-        inner_dimen = { w = 1072, h = 1448 },
-        item_group = makeWidgetClass():new{},
-        content_group = makeWidgetClass():new{},
-        is_borderless = true,
-        no_title = true,
+    log.alive, log.decoded = 0, 0
+    return {
+        renderImageData = function(_, data)
+            log.decoded = log.decoded + 1
+            local w, h = ComicInfo.imageDimensions(data)
+            if not w then error("cannot decode") end
+            log.alive = log.alive + 1
+            return bitmap(w, h)
+        end,
+        scaleBlitBuffer = function(_, _bb, w, h)
+            log.alive = log.alive + 1
+            return bitmap(w, h)
+        end,
     }
+end
 
-    -- Page 1 (items 1..9)
-    rendered_cover_files = {}
-    menu.page = 1
-    menu:updateItems(1)
-    assertEq(menu.page_num, 3, "21 items at 3x3 = 3 pages")
-    assertEq(#rendered_cover_files, 9, "Page 1 rendered 9 covers")
-    for i = 1, 9 do
-        assertEq(resolve_calls[i], 1, "Page 1 item resolved once: " .. i)
-        assert(item_table[i].cover_path ~= nil, "Page 1 item cover_path populated: " .. i)
-    end
-    for i = 10, 21 do
-        assertEq(resolve_calls[i], 0, "Page 2/3 items not yet resolved on Page 1: " .. i)
-    end
+test("CoverCache: 1600x2400 covers are stored as thumbnails, keyed by path, mtime and size", function()
+    local dir = tmpDir("scale")
+    local cbz, log = dir .. "/One Piece 01.cbz", {}
+    writeStoredZip(cbz, { { name = "001.png", data = fakePng(1600, 2400) } })
+    local cache = CoverCache.new({ covers_dir = dir .. "/covers", renderer = fakeRenderer(log) })
+    local card = { type = "book", path = cbz }
+    local opts = { skip_document_registry = true }
 
-    -- Page 2 (items 10..18)
-    rendered_cover_files = {}
-    menu.page = 2
-    menu:updateItems(1)
-    assertEq(#rendered_cover_files, 9, "Page 2 rendered 9 covers")
-    for i = 10, 18 do
-        assertEq(resolve_calls[i], 1, "Page 2 item resolved once: " .. i)
-        assert(item_table[i].cover_path ~= nil, "Page 2 item cover_path populated: " .. i)
-        assert(io.open(item_table[i].cover_path, "rb") ~= nil, "Page 2 cover exists on disk: " .. i)
-    end
+    local none, pending = cache:resolveCover(card, { cache_only = true })
+    assertEq(none, nil, "not extracted while painting"); assertEq(pending, true, "worth extracting")
+    local first = assert(cache:resolveCover(card, opts))
+    assertEq(log.written, "360x540", "scaled before touching the disk")
+    assertEq(log.alive, 0, "bitmaps freed")
+    assertEq(cache:resolveCover(card, opts), first, "cached")
+    assertEq(log.decoded, 1, "decoded once")
 
-    -- Page 3 (items 19..21)
-    rendered_cover_files = {}
-    menu.page = 3
-    menu:updateItems(1)
-    assertEq(#rendered_cover_files, 3, "Page 3 rendered remaining 3 covers")
-    for i = 19, 21 do
-        assertEq(resolve_calls[i], 1, "Page 3 item resolved once: " .. i)
-        assert(item_table[i].cover_path ~= nil, "Page 3 item cover_path populated: " .. i)
-    end
+    fake_mtimes[cbz] = 1800000000
+    local second = assert(cache:resolveCover(card, opts))
+    assert(second ~= first, "a replaced file gets a new cover")
+    cache:resolveCover(card, { force = true, skip_document_registry = true })
+    assertEq(log.decoded, 3, "refreshing extracts again")
 
-    -- Flip back to Page 1 -> ZERO re-extractions (memoized cover_path reused!)
-    rendered_cover_files = {}
-    menu.page = 1
-    menu:updateItems(1)
-    assertEq(#rendered_cover_files, 9, "Page 1 flip-back still renders all 9 covers")
-    for i = 1, 9 do
-        assertEq(resolve_calls[i], 1, "Page 1 item NOT re-extracted on flip-back: " .. i)
-    end
+    local w, h = CoverCache.thumbnailSize(3000, 1000)
+    assertEq(w .. "x" .. h, "360x120", "wide image")
+    w, h = CoverCache.thumbnailSize(200, 300)
+    assertEq(w .. "x" .. h, "200x300", "never enlarged")
+    fake_mtimes[cbz] = nil
+    os.execute("rm -rf " .. dir)
+end)
 
-    -- Switch to List view on Page 2 (items 8..14 at 7 rows/page) -> renders all 7 covers!
-    rendered_cover_files = {}
-    menu.view_mode = "list"
-    menu.page = 2
-    menu:updateItems(1)
-    assertEq(#rendered_cover_files, 7, "List view Page 2 renders all 7 covers")
+test("CoverCache: failures and crashes are remembered, and an older cache is wiped", function()
+    local dir = tmpDir("failed")
+    local covers, log = dir .. "/covers", {}
+    writeStoredZip(dir .. "/bad.cbz", { { name = "001.jpg", data = "\255\216\255\224" .. string.rep("x", 90) } })
+    local card, opts = { type = "book", path = dir .. "/bad.cbz" }, { skip_document_registry = true }
+    writeFile(covers .. "/0123456789abcdef.jpg", "full size cover of the first version")
+    writeFile(covers .. "/_index.lua", "return {}")
 
-    -- Cleanup
-    cache:clear()
-    for _, p in ipairs(created_paths) do os.remove(p) end
-    package.loaded["lib_ui/grid_menu"] = prev_gm
-    for k, prev in pairs(stub_mods) do
-        package.loaded[k] = prev
-    end
+    local cache = CoverCache.new({ covers_dir = covers, renderer = fakeRenderer(log) })
+    assertEq(exists(covers .. "/0123456789abcdef.jpg"), false, "covers from the old schema removed")
+    assertEq(cache:resolveCover(card, opts), nil, "no cover")
+    assertEq(cache:resolveCover(card, opts), nil, "still none")
+    assertEq(log.decoded, 1, "tried only once")
+    cache:flushIndex()
+    cache = CoverCache.new({ covers_dir = covers, renderer = fakeRenderer(log) })
+    local __, pending = cache:resolveCover(card, { cache_only = true })
+    assertEq(pending, nil, "not even after a restart")
+    fake_mtimes[card.path] = 1800000001
+    __, pending = cache:resolveCover(card, { cache_only = true })
+    assertEq(pending, true, "until the file changes")
+
+    writeFile(covers .. "/_extracting", CoverCache.keyForFile(card.path) .. "\n")
+    cache = CoverCache.new({ covers_dir = covers, renderer = fakeRenderer(log) })
+    __, pending = cache:resolveCover(card, { cache_only = true })
+    assertEq(pending, nil, "a file that took the app down is not opened again")
+    fake_mtimes[card.path] = nil
+    os.execute("rm -rf " .. dir)
+end)
+
+test("CoverCache: EPUB asks the document engine first, then the cover declared in the OPF", function()
+    local dir = tmpDir("epub")
+    local epub, log = dir .. "/libro.epub", {}
+    writeStoredZip(epub, {
+        { name = "META-INF/container.xml", data = '<container><rootfiles><rootfile full-path="OPS/b.opf"/></rootfiles></container>' },
+        { name = "OPS/b.opf", data = '<package><metadata><meta name="cover" content="c"/></metadata><manifest><item id="l" href="cover_publisher_logo.png"/><item id="c" href="img/z.png"/></manifest></package>' },
+        { name = "OPS/cover_publisher_logo.png", data = fakePng(100, 50) },
+        { name = "OPS/img/z.png", data = fakePng(800, 1200) },
+    })
+    local renderer, opened, engine_cover = fakeRenderer(log), 0, true
+    package.loaded["document/documentregistry"] = {
+        registry = {},
+        openDocument = function()
+            opened = opened + 1
+            return {
+                getCoverPageImage = function() return engine_cover and renderer:renderImageData(fakePng(1000, 2000)) end,
+                close = function() end,
+            }
+        end,
+    }
+    local cache = CoverCache.new({ covers_dir = dir .. "/covers", renderer = renderer })
+    local card = { type = "book", path = epub }
+    local ok, err = pcall(function()
+        assert(cache:resolveCover(card, {}))
+        assertEq(opened, 1, "engine first"); assertEq(log.written, "270x540", "engine cover")
+        engine_cover = false
+        assert(cache:resolveCover(card, { force = true }))
+        assertEq(opened, 2, "engine tried"); assertEq(log.written, "360x540", "then the OPF cover, not the logo")
+        assertEq(exists(dir .. "/covers/_extracting"), false, "crash marker removed")
+        assertEq(log.alive, 0, "bitmaps freed")
+    end)
+    package.loaded["document/documentregistry"] = nil
+    os.execute("rm -rf " .. dir)
+    assert(ok, err)
 end)
 
 --------------------------------------------------------------------------------
--- Summary
+-- UI text
 --------------------------------------------------------------------------------
-print(string.format("\nVisual Cover Library Test Summary: %d passed, %d failed", passed, failed))
-if failed > 0 then
-    os.exit(1)
+local function readSource(rel)
+    local fh = assert(io.open(plugin_root .. "/" .. rel, "rb"))
+    local src = fh:read("*a")
+    fh:close()
+    return src
 end
+
+test("L10n: every UI string of the plugin has a Spanish translation with the same placeholders", function()
+    local checked = 0
+    for _, rel in ipairs(ALL_PLUGIN_FILES) do
+        if rel ~= "lib_common/l10n.lua" then
+            local src = readSource(rel):gsub("\n%s*%-%-[^\n]*", "")
+            local function check(literal)
+                local msgid = assert(loadstring('return "' .. literal .. '"'))()
+                local es = L10n.ES[msgid]
+                checked = checked + 1
+                if not es then error(string.format("untranslated string in %s: %q", rel, msgid)) end
+                for n = 1, 9 do
+                    assertEq(es:find("%" .. n, 1, true) ~= nil, msgid:find("%" .. n, 1, true) ~= nil,
+                        "placeholder %" .. n .. " of " .. msgid)
+                end
+            end
+            for __, pattern in ipairs({
+                '%f[%w_]_%(%s*"(.-[^\\])"', '%f[%w_]T%(%s*"(.-[^\\])"', 'L10n%.t%(%s*"(.-[^\\])"',
+                'L10n%.template%(%s*"(.-[^\\])"', 'label_key%s*=%s*"(.-)"',
+            }) do
+                for literal in src:gmatch(pattern) do check(literal) end
+            end
+            -- Text given to a widget without going through the translation function
+            for __, field in ipairs({ "text", "title", "title_text", "ok_text", "cancel_text", "input_hint", "description" }) do
+                local literal = src:match("[^%w_]" .. field .. '%s*=%s*"(%a[^"]+)"')
+                if literal then error(string.format("%s: %s = %q is not translatable", rel, field, literal)) end
+            end
+        end
+    end
+    assert(checked > 90, "the scan found the strings (" .. checked .. ")")
+    assertEq(L10n.ES["Untitled"], "Sin título", "Untitled")
+end)
+
+test("UI: no emoji or symbol glyphs, icons come from KOReader's SVG files", function()
+    for _, rel in ipairs(ALL_PLUGIN_FILES) do
+        local line_no = 0
+        for line in (readSource(rel) .. "\n"):gmatch("(.-)\n") do
+            line_no = line_no + 1
+            -- 4-byte UTF-8 (emoji), U+2300-U+27BF (symbols, dingbats, shapes), U+21BA/U+21BB (reload arrows)
+            local bad = line:find("\240") or line:find("\226[\140-\158]") or line:find("\226\134[\186\187]")
+            if bad then error(string.format("symbol glyph at %s:%d: %s", rel, line_no, line)) end
+        end
+    end
+end)
+
+test("Series labels: clean Vol. / Cap. wording and no repeated status", function()
+    G_reader_settings = { readSetting = function(_, k) return k == "language" and "es" or nil end }
+    local ok, err = pcall(function()
+        local function label(name)
+            return SeriesGrouper.shortLabel(select(2, SeriesGrouper.group({ makeMangaFile("/m/S/" .. name, "/m") }))[1].items[1])
+        end
+        assertEq(label("S Vol. 03.cbz"), "Vol. 3", "volume")
+        assertEq(label("S Cap. 010.5.cbz"), "Cap. 10.5", "chapter")
+        assertEq(label("S Vol. 2 Cap. 7.cbz"), "Vol. 2 · Cap. 7", "both")
+    end)
+    G_reader_settings = nil
+    assert(ok, err)
+end)
+
+--------------------------------------------------------------------------------
+-- Stubbed KOReader UI
+--------------------------------------------------------------------------------
+local function withStubs(fn)
+    local env = { tasks = {}, shown = {}, events = {}, actions = {}, dirty = {} }
+    local saved_modules, saved_path = {}, package.path
+    function env.stub(name, mod)
+        if saved_modules[name] == nil then saved_modules[name] = package.loaded[name] or false end
+        package.loaded[name] = mod
+        return mod
+    end
+    local Widget = {}
+    Widget.__index = Widget
+    function Widget:extend(o)
+        o = setmetatable(o or {}, self)
+        o.__index = o
+        return o
+    end
+    function Widget:new(o)
+        o = self:extend(o)
+        if o.init then o:init() end
+        return o
+    end
+    function Widget:getSize() return self.dimen or { w = self.width or 10, h = self.height or 10 } end
+    function Widget:copy()
+        local o = setmetatable({}, getmetatable(self))
+        for k, v in pairs(self) do o[k] = v end
+        return o
+    end
+    function Widget:combine() return self end
+    function Widget:free() end
+    function Widget:update() end
+    function Widget:resetLayout() end
+    function Widget:clear() for i = #self, 1, -1 do self[i] = nil end end
+    env.Widget = Widget
+
+    env.stub("device", { screen = {
+        scaleBySize = function(_, n) return math.floor(n) end,
+        getWidth = function() return 1072 end,
+        getHeight = function() return 1448 end,
+    } })
+    env.stub("ffi/blitbuffer", {})
+    env.stub("ui/font", { getFace = function() return {} end })
+    env.stub("ui/event", { new = function(_, name, ...) return { name = name, args = { ... } } end })
+    env.stub("ui/time", { now = function() return os.clock() * 1000 end, ms = function(n) return n end })
+    env.stub("logger", { dbg = function() end, info = function() end, warn = function() end, err = function() end })
+    env.stub("ui/trapper", { wrap = function(_, f) f() end, info = function() return true end, clear = function() end })
+    env.stub("dispatcher", { registerAction = function(_, name, spec) env.actions[name] = spec end })
+    local UIManager = env.stub("ui/uimanager", {
+        show = function(_, w) env.shown[#env.shown + 1] = w end,
+        close = function(_, w)
+            for i = #env.shown, 1, -1 do
+                if env.shown[i] == w then table.remove(env.shown, i) end
+            end
+            if w.onCloseWidget then w:onCloseWidget() end
+        end,
+        setDirty = function(_, _w, f) env.dirty[#env.dirty + 1] = type(f) == "function" and { f() } or { f } end,
+        scheduleIn = function(_, _delay, f) env.tasks[#env.tasks + 1] = f end,
+        nextTick = function(_, f) env.tasks[#env.tasks + 1] = f end,
+        unschedule = function(_, f)
+            for i = #env.tasks, 1, -1 do
+                if env.tasks[i] == f then table.remove(env.tasks, i) end
+            end
+        end,
+        broadcastEvent = function(_, ev) env.events[#env.events + 1] = ev.name end,
+        getTopmostVisibleWidget = function() return env.shown[#env.shown] end,
+    })
+    env.UIManager = UIManager
+    function env.tick() -- run what is scheduled now, not what that schedules
+        local tasks = env.tasks
+        env.tasks = {}
+        for _, f in ipairs(tasks) do f() end
+        return #tasks
+    end
+    for _, name in ipairs({
+        "geometry", "gesturerange", "widget/button", "widget/buttondialog", "widget/confirmbox",
+        "widget/container/centercontainer", "widget/container/framecontainer", "widget/container/inputcontainer",
+        "widget/container/leftcontainer", "widget/container/topcontainer", "widget/container/widgetcontainer",
+        "widget/doublespinwidget", "widget/horizontalgroup", "widget/horizontalspan", "widget/iconbutton",
+        "widget/iconwidget", "widget/imagewidget", "widget/infomessage", "widget/inputdialog", "widget/linewidget",
+        "widget/pathchooser", "widget/progresswidget", "widget/spinwidget", "widget/textboxwidget",
+        "widget/textviewer", "widget/textwidget", "widget/titlebar", "widget/verticalgroup", "widget/verticalspan",
+    }) do
+        env.stub("ui/" .. name, Widget:extend{})
+    end
+    local Menu = env.stub("ui/widget/menu", Widget:extend{ page = 1 })
+    function Menu:init()
+        self.show_parent, self.title_bar = self, self.custom_title_bar
+        self.dimen = Widget:new{ w = 1072, h = 1448 }
+        self.inner_dimen, self.item_group, self.content_group = self.dimen, Widget:new{}, Widget:new{}
+        self.page_info, self.return_button = Widget:new{}, Widget:new{}
+        self.page = 1
+        self:_recalculateDimen()
+        if self.item_table.current then self.page = self:getPageNumber(self.item_table.current) end
+        self:updateItems(1)
+    end
+    function Menu:updatePageInfo() end
+    function Menu:onCloseWidget() end
+    function Menu:onClose() UIManager:close(self) end
+    function Menu:onGotoPage(page) self.page = page; self:updateItems(1) end
+    function Menu:switchItemTable(title, items, itemnumber, _match, subtitle)
+        self.title, self.subtitle = title, subtitle or self.subtitle
+        self.item_table = items
+        if itemnumber ~= -1 then self.page = 1 end
+        self:updateItems(1)
+    end
+
+    -- Fresh UI modules, bound to these stubs
+    for _, rel in ipairs(ALL_PLUGIN_FILES) do
+        local name = rel:match("^(lib_ui/.*)%.lua$")
+        if name then env.stub(name, nil) end
+    end
+    local ok, err = pcall(fn, env)
+    package.path = saved_path
+    for name, mod in pairs(saved_modules) do package.loaded[name] = mod or nil end
+    G_reader_settings = nil
+    assert(ok, err)
+end
+
+local function loadMain()
+    -- Same as PluginLoader: package.path only has the plugin while main.lua is being loaded
+    return assert(loadfile(plugin_root .. "/main.lua"))()
+end
+
+test("Cover job: placeholders first, one cover per tick, cancelled on page change and close", function()
+    withStubs(function(env)
+        local LibraryGridMenu = require("lib_ui/grid_menu")
+        local dir = tmpDir("job")
+        local cover = dir .. "/cover.png"
+        writeFile(cover, fakePng(360, 540))
+        local extracted, entries = {}, {}
+        for i = 1, 14 do
+            entries[i] = {
+                title = "Serie " .. i,
+                -- 3 is already known to have no cover, 2 is found not to have one
+                peek_cover = function() return nil, i ~= 3 and not (i == 2 and extracted[2]) end,
+                resolve_cover = function() extracted[#extracted + 1] = i; return i ~= 2 and cover or nil end,
+            }
+        end
+        local closed, flushed = 0, 0
+        local menu = LibraryGridMenu:new{
+            item_table = entries,
+            on_closed = function() closed = closed + 1 end,
+            on_covers_done = function() flushed = flushed + 1 end,
+        }
+        env.UIManager:show(menu)
+        assertEq(menu.page_num, 3, "3x2 by default: 14 items in 3 pages")
+        assertEq(menu.dithered, true, "color waveform")
+        assertEq(env.dirty[1][3], true, "dithered refresh")
+        assertEq(#extracted, 0, "nothing extracted while building the page")
+        env.tick()
+        assertEq(#extracted, 1, "one per tick")
+        assertEq(entries[1].cover_path, cover, "kept for this session")
+        env.tick()
+        assertEq(menu.layout[1][2].cover.has_image, false, "no cover: placeholder stays")
+
+        env.shown[#env.shown + 1] = {} -- a dialog on top
+        env.tick()
+        assertEq(#extracted, 2, "paused under a dialog")
+        env.shown[#env.shown] = nil
+
+        menu:onGotoPage(2)
+        assertEq(#env.tasks, 1, "job of page 1 cancelled")
+        env.tick()
+        assertEq(extracted[3], 7, "page 2 starts with its own covers")
+        while env.tick() > 0 do end
+        assertEq(#extracted, 8, "6 covers of page 2, one of them already counted")
+        assert(flushed >= 1, "cache index saved at the end")
+
+        menu:onGotoPage(1)
+        while env.tick() > 0 do end
+        assertEq(table.concat(extracted, ",", 9), "4,5,6", "back on page 1: only what was missing, failures not retried")
+
+        menu:onGotoPage(3)
+        assertEq(#env.tasks, 1, "working on page 3")
+        env.UIManager:close(menu)
+        assertEq(#env.tasks, 0, "cancelled on close"); assertEq(closed, 1, "close hook")
+        os.execute("rm -rf " .. dir)
+    end)
+end)
+
+test("Browser: opens on a tab with content, visible search and filter, ways out of empty pages, restored state", function()
+    withStubs(function(env)
+        local dir = tmpDir("browser")
+        G_reader_settings = { readSetting = function(_, k) return k == "language" and "es" or nil end }
+        local s = Settings.open({ store = {} })
+        s:set("default_tab", "completed")
+        local index = LibraryIndex.open({ path = dir .. "/idx" })
+        for i = 1, 9 do
+            index:putRecord(makeMangaFile(string.format("/m/%s/%s Vol. 1.cbz", ("abcdefghi"):sub(i, i):rep(7), ("abcdefghi"):sub(i, i):rep(7)), "/m"))
+        end
+        index:putRecord(makeBookFile("/l/Dune.epub"))
+        local opened, scans = nil, 0
+        local plugin = {
+            settings = s, index = index, cover_cache = CoverCache.new({ covers_dir = dir .. "/covers", renderer = false }),
+            openBookFile = function(_, path) opened = path end,
+            startBackgroundScan = function() scans = scans + 1; return true end,
+            cancelBackgroundScan = function() end,
+            isScanDue = function() return false end,
+        }
+        local LibraryBrowser = require("lib_ui/library_browser")
+        LibraryBrowser.show(plugin)
+        local menu = env.shown[1]
+        assertEq(#menu.item_table, 10, "empty tab replaced by Todo")
+        assertEq(menu.subtitle, "10 elementos • Ordenar por: Reciente", "subtitle")
+        assertEq(scans, 1, "background scan on open")
+        assert(menu.on_search, "search button in the title bar")
+        LibraryBrowser.show(plugin)
+        assertEq(#env.shown, 1, "never opened twice")
+
+        local entry
+        for _, e in ipairs(menu.item_table) do if e.title == "Dune" then entry = e end end
+        assertEq(entry.format_badge, "EPUB", "format on books"); assertEq(entry.status_badge, nil, "no badge for unread")
+        assertEq(menu.item_table[1].format_badge, nil, "no format on manga"); assertEq(menu.item_table[1].subtitle, "1 volumen", "no repetition")
+        entry.callback()
+        assertEq(opened, "/l/Dune.epub", "book opened")
+
+        menu.search_callback("nada de nada")
+        assertEq(#menu.item_table, 0, "no results")
+        assertEq(menu.empty_state().buttons[1].text, "Limpiar búsqueda", "way out of a search")
+        menu.empty_state().buttons[1].callback()
+        assertEq(#menu.item_table, 10, "search cleared")
+
+        menu:onGotoPage(2)
+        menu.item_table[8].callback()
+        assertEq(#env.shown, 2, "series view on top")
+        local state = LibraryBrowser.captureState()
+        assertEq(state.page, 2, "page"); assert(state.series.path, "series")
+        LibraryBrowser.closeAll()
+        assertEq(#env.shown, 0, "nothing left on the window stack"); assertEq(LibraryBrowser.captureState(), nil, "closed")
+
+        state.search = ""
+        LibraryBrowser.show(plugin, state)
+        assertEq(#env.shown, 2, "browser and series reopened"); assertEq(env.shown[1].page, 2, "same page")
+        assertEq(scans, 1, "no new scan right after a book")
+        LibraryBrowser.closeAll({})
+        assertEq(#env.shown, 2, "another plugin instance does not close it")
+        LibraryBrowser.closeAll(plugin)
+
+        s:set("default_tab", "all")
+        LibraryBrowser.show(plugin, { tab = "books", search = "aaaaaaa", page = 1 })
+        assertEq(env.shown[1].empty_state().buttons[2].text, "Ver todo", "way out of an empty tab")
+        env.shown[1].search_callback("aaaaaaa")
+        assertEq(#env.shown[1].item_table, 1, "found in another tab")
+        LibraryBrowser.closeAll()
+        os.execute("rm -rf " .. dir)
+    end)
+end)
+
+test("Covers: page shaped and cut only at the bottom, with a filter chip or a tall header too", function()
+    withStubs(function(env)
+        local LibraryGridMenu = require("lib_ui/grid_menu")
+        local dir = tmpDir("framing")
+        local cover = dir .. "/cover.png"
+        writeFile(cover, fakePng(360, 540))
+        local heights = {}
+        for _, banner_h in ipairs({ 0, 90, 170, 330 }) do
+            local menu = LibraryGridMenu:new{
+                item_table = { { title = "One Piece", cover_path = cover } },
+                top_banner_builder = function() return env.Widget:new{ dimen = { w = 1072, h = banner_h } } end,
+            }
+            local box = menu.layout[1][1].cover
+            local ratio = box.width / box.height
+            assert(ratio >= 0.61 and ratio <= 0.69, "banner " .. banner_h .. ": ratio " .. ratio)
+            assert(box.height < menu.item_height, "fits in its row")
+            assertEq(box.has_image, true, "image")
+            assertEq(box[1].center_y_ratio, 0, "aligned to the top")
+            heights[#heights + 1] = menu.item_height
+        end
+        assert(heights[1] > heights[2] and heights[2] > heights[3] and heights[3] > heights[4], "rows follow the banner")
+        os.execute("rm -rf " .. dir)
+    end)
+end)
+
+test("Settings dialog: shows the folders and the start screen really in use", function()
+    withStubs(function(env)
+        local global = { language = "es", home_dir = "/tmp", start_with = "library" }
+        G_reader_settings = {
+            readSetting = function(_, k) return global[k] end,
+            saveSetting = function(_, k, v) global[k] = v end,
+        }
+        local saved_defaults = Settings.DEFAULT_FOLDERS
+        Settings.DEFAULT_FOLDERS = {}
+        local s = Settings.open({ store = {} })
+        local plugin = { settings = s, cover_cache = { getStats = function() return { files = 0, bytes = 0 } end } }
+        local SettingsMenu = require("lib_ui/settings_menu")
+        local function button(text)
+            for _, row in ipairs(env.shown[#env.shown].buttons) do
+                if row[1].text:find(text, 1, true) then return row[1] end
+            end
+            error("no button " .. text)
+        end
+        SettingsMenu.showSettingsDialog(plugin)
+        assertEq(button("Carpetas").text, "Carpetas de biblioteca: 1", "the home folder counts")
+        assertEq(button("Abrir al iniciar").checked_func(), true, "KOReader starts with the library")
+        button("Abrir al iniciar").callback()
+        assertEq(button("Abrir al iniciar").checked_func(), false, "turned off for real")
+        assertEq(global.start_with, "filemanager", "also in KOReader's own setting")
+        button("Abrir al iniciar").callback()
+        assertEq(button("Abrir al iniciar").checked_func(), true, "and on again")
+        global.start_with = "history"
+        button("Abrir al iniciar").callback()
+        assertEq(global.start_with, "history", "another start screen is left alone")
+        Settings.DEFAULT_FOLDERS = saved_defaults
+    end)
+end)
+
+test("Browser: one tap to Komga while it is enabled, and removable Unread / Completed filters", function()
+    withStubs(function(env)
+        local dir = tmpDir("komga_tab")
+        G_reader_settings = { readSetting = function(_, k) return k == "language" and "es" or nil end }
+        local s = Settings.open({ store = {} })
+        local index = LibraryIndex.open({ path = dir .. "/idx" })
+        index:putRecord(makeBookFile("/l/Dune.epub"))
+        local plugin = {
+            ui = { komga = {} }, settings = s, index = index,
+            cover_cache = CoverCache.new({ covers_dir = dir .. "/covers", renderer = false }),
+            startBackgroundScan = function() return true end,
+            cancelBackgroundScan = function() end,
+        }
+        local LibraryBrowser = require("lib_ui/library_browser")
+        -- Tappable boxes of the banner by label, and their labels in order
+        local function boxes()
+            local found, labels = {}, {}
+            local function walk(w)
+                if type(w) ~= "table" then return end
+                if w.callback and w.content then
+                    local label = w.content.text or w.content[1].text
+                    found[label] = w
+                    labels[#labels + 1] = label
+                    return
+                end
+                for _, child in ipairs(w) do walk(child) end
+            end
+            walk(env.shown[1]._active_banner)
+            return found, table.concat(labels, "|")
+        end
+
+        LibraryBrowser.show(plugin)
+        local found, labels = boxes()
+        assertEq(labels, "Todo|Libros|Manga|Leyendo|Komga", "top bar")
+        found["Komga"].callback()
+        assertEq(env.events[#env.events], "KomgaBrowse", "Komga told to open")
+        assertEq(#env.shown, 1, "library still below, to come back to")
+
+        env.shown[1].onLeftButtonTap()
+        assertEq(env.shown[2].title, "Opciones de Biblioteca", "title of the menu")
+        local unread
+        for _, row in ipairs(env.shown[2].buttons) do
+            for _, b in ipairs(row) do if b.text == "No leídos" then unread = b end end
+        end
+        unread.callback()
+        assertEq(#env.shown, 1, "menu closed"); assertEq(s:get("default_tab"), "unread", "filter on")
+        found, labels = boxes()
+        local chip = "Filtro: «No leídos» · 1 resultado"
+        assertEq(labels, "Todo|Libros|Manga|Leyendo|Komga|" .. chip, "active filter in sight")
+        found[chip].callback()
+        assertEq(s:get("default_tab"), "all", "filter off")
+        LibraryBrowser.closeAll()
+
+        plugin.ui.komga = nil
+        LibraryBrowser.show(plugin)
+        assertEq(select(2, boxes()), "Todo|Libros|Manga|Leyendo", "nothing to tap when Komga is disabled")
+        LibraryBrowser.closeAll()
+        os.execute("rm -rf " .. dir)
+    end)
+end)
+
+test("main.lua: menu entry, startup, live progress, manga mode and return to the library", function()
+    withStubs(function(env)
+        local dir = tmpDir("main")
+        env.stub("datastorage", {
+            getSettingsDir = function() return dir .. "/settings" end,
+            getCacheDir = function() return dir .. "/cache" end,
+        })
+        local store = { open_on_startup = true }
+        env.stub("luasettings", { open = function() return {
+            readSetting = function(_, k) return store[k] end,
+            saveSetting = function(_, k, v) store[k] = v end,
+            flush = function() end,
+        } end })
+        local manga, book = dir .. "/Manga/Serie/Serie 1.cbz", dir .. "/Libros/b.epub"
+        writeFile(manga, "x"); writeFile(book, "x")
+        store.folders = { { path = dir .. "/Manga", kind = "manga" }, { path = dir .. "/Libros", kind = "books" } }
+        local reader_opened, fm_shown = nil, nil
+        env.stub("apps/reader/readerui", { showReader = function(_, f) reader_opened = f end })
+        env.stub("apps/filemanager/filemanager", { showFiles = function(_, d, f) fm_shown = f end })
+        env.stub("document/documentregistry", { hasProvider = function(_, f) return not f:find("xyz$") end })
+        -- PluginLoader events reach the plugin as methods
+        local function fileManager()
+            local items, post = {}, {}
+            return { menu = { registerToMainMenu = function(_, p) p:addToMainMenu(items) end }, items = items, post = post,
+                registerPostInitCallback = function(_, f) post[#post + 1] = f end }
+        end
+        local function boot(Plugin, ui)
+            local plugin = Plugin:new{ ui = ui }
+            for _, f in ipairs(ui.post or {}) do f() end
+            local shown = #env.shown
+            env.tick()
+            return plugin, #env.shown > shown
+        end
+        local function reader(file, settings, percent)
+            local ui = {
+                document = { file = file }, manga = { manga_mode = false }, toggled = false,
+                doc_settings = { readSetting = function(_, k) return settings[k] end },
+                view = { footer = { percent_finished = percent } },
+            }
+            function ui.handleEvent(_, ev) if ev.name == "ToggleMangaMode" then ui.toggled = ev.args[1] end end
+            function ui.onClose() ui.closed = true end
+            return ui
+        end
+
+        -- "Start with last document": closing it must not open the library
+        local Plugin = loadMain()
+        boot(Plugin, reader(book, {}, 0))
+        local __, opened = boot(Plugin, fileManager())
+        assertEq(opened, false, "exit not hijacked")
+
+        -- Normal start with "open on startup"
+        Plugin = loadMain()
+        local ui = fileManager()
+        local plugin
+        plugin, opened = boot(Plugin, ui)
+        assertEq(opened, true, "opened on startup, without ui.file_chooser")
+        plugin:showBrowser()
+        assertEq(#env.shown, 1, "only once")
+        for _ = 1, 50 do env.tick() end
+        assertEq(plugin.index:getFileCount(), 2, "background scan filled the empty index")
+        assertEq(#env.shown[1].item_table, 2, "and the browser")
+
+        -- Menu entry
+        local item = ui.items.preader_library
+        assertEq(item.sub_item_table_func or item.sub_item_table, nil, "no submenu")
+        plugin:onCloseWidget()
+        assertEq(#env.shown, 0, "closed with its file manager")
+        item.callback()
+        assertEq(#env.shown, 1, "tap opens the library")
+        env.shown[1]:onClose()
+        item.hold_callback()
+        assertEq(#env.shown, 1, "hold opens the settings"); env.shown = {}
+        assert(env.actions.preader_open_library and env.actions.preader_scan_library, "dispatcher actions")
+
+        -- Unknown and missing files keep the library open
+        plugin:showBrowser()
+        plugin:openBookFile(dir .. "/missing.cbz")
+        writeFile(dir .. "/a.xyz", "x"); plugin:openBookFile(dir .. "/a.xyz")
+        assertEq(reader_opened, nil, "nothing opened"); assertEq(#env.shown, 3, "library and two messages")
+        env.shown[3], env.shown[2] = nil, nil
+
+        -- Open a manga from the library
+        plugin:openBookFile(manga)
+        assertEq(reader_opened, manga, "opened"); assertEq(#env.shown, 0, "library closed first")
+        assertEq(env.events[#env.events], "SetupShowReader", "custom menus told to close")
+        local rd = reader(manga, { percent_finished = 0.1, summary = { status = "reading" } }, 0.75)
+        local rd_plugin = boot(Plugin, rd)
+        rd_plugin:onReaderReady()
+        assertEq(rd.toggled, true, "right to left on first open")
+        rd_plugin:onCloseDocument()
+        assertEq(rd_plugin.index:getRecord(manga).percent_finished, 0.75, "live percentage, not the stale 0.1")
+        __, opened = boot(Plugin, fileManager())
+        assertEq(opened, true, "back to the library")
+        env.shown[1]:onClose()
+        __, opened = boot(Plugin, fileManager())
+        assertEq(opened, false, "only right after the book")
+
+        -- The reader's own choice and books are respected
+        plugin:openBookFile(manga)
+        rd = reader(manga, { manga_mode = false }, 0); boot(Plugin, rd):onReaderReady()
+        assertEq(rd.toggled, false, "manga mode turned off by the user")
+        rd = reader(book, {}, 0); rd_plugin = boot(Plugin, rd); rd_plugin:onReaderReady()
+        assertEq(rd.toggled, false, "not for books")
+
+        -- "Show in file manager" over an open book
+        rd_plugin:openInFileManager(manga)
+        assertEq(rd.closed, true, "book closed first"); assertEq(fm_shown, manga, "then the folder")
+        __, opened = boot(Plugin, fileManager())
+        assertEq(opened, false, "without coming back to the library")
+        os.execute("rm -rf " .. dir)
+    end)
+end)
+
+test("_meta.lua: no deprecated name field", function()
+    local meta = assert(loadfile(plugin_root .. "/_meta.lua"))()
+    assertEq(meta.name, nil, "name")
+    assert(meta.fullname and meta.description, "fullname and description")
+end)
+
+--------------------------------------------------------------------------------
+-- The same file inside the real runtime
+--------------------------------------------------------------------------------
+local function shellQuote(str) return "'" .. str:gsub("'", "'\\''") .. "'" end
+
+local real = require("libs/libkoreader-lfs").realpath
+local runtime = os.getenv("PREADER_RUNTIME") or (real(repo_root) .. "/../build_cache/linux_runtime/lib/koreader")
+if not exists(runtime .. "/setupkoenv.lua") or not exists(runtime .. "/luajit") then
+    print("[SKIP] Runtime tests (SQLite, real image scaling): no KOReader runtime at " .. runtime)
+else
+    local home = tmpDir("ko_home")
+    local pipe = io.popen(string.format("cd %s && KO_HOME=%s SDL_VIDEODRIVER=offscreen EMULATE_READER_W=1072 EMULATE_READER_H=1448 "
+        .. "./luajit %s %s --runtime 2>&1; echo exit:$?", shellQuote(runtime), shellQuote(home),
+        shellQuote(real(arg[0])), shellQuote(real(repo_root))))
+    local output = pipe:read("*a")
+    pipe:close()
+    os.execute("rm -rf " .. home)
+    for line in output:gmatch("[^\n]+") do
+        if line:find("^%[PASS%]") then passed = passed + 1 end
+        if line:find("^%[FAIL%]") then failed = failed + 1 end
+        if line:find("^%[[PF]A[SI][SL]%]") or line:find("[BENCH]", 1, true) then print(line) end
+    end
+    if not output:find("Test Summary", 1, true) then
+        failed = failed + 1
+        print("[FAIL] Runtime tests did not finish:\n" .. output:sub(-2000))
+    end
+end
+
+finish()

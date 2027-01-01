@@ -1,14 +1,12 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- PReader Visual Cover Library — Main Browser ("Biblioteca Visual")
--- Top filter tabs: Todo | Libros | Manga | Leyendo | No leídos | Terminados
--- Instant search, Sort (Reciente / Título / Progreso / Añadido), Grid 3x3 / List toggle,
--- Folder manager shortcut, Book direct-open, Manga Series -> SeriesView.
+-- PReader Visual Cover Library — Main Browser
+-- Filter tabs, search button in the title bar, sorting, grid/list, book opening and series view.
 
 local Blitbuffer = require("ffi/blitbuffer")
-local Button = require("ui/widget/button")
 local ButtonDialog = require("ui/widget/buttondialog")
+local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
-local FrameContainer = require("ui/widget/container/framecontainer")
+local Event = require("ui/event")
 local Geom = require("ui/geometry")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
@@ -17,7 +15,9 @@ local LineWidget = require("ui/widget/linewidget")
 local TextViewer = require("ui/widget/textviewer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
+local VerticalSpan = require("ui/widget/verticalspan")
 
+local Components = require("lib_ui/components")
 local L10n = require("lib_common/l10n")
 local LibraryGridMenu = require("lib_ui/grid_menu")
 local SeriesView = require("lib_ui/series_view")
@@ -29,11 +29,16 @@ local Screen = Device.screen
 
 local LibraryBrowser = {}
 
+-- Always in sight, at the top
 local FILTER_TABS = {
     { id = "all",       label_key = "All" },
     { id = "books",     label_key = "Books" },
     { id = "manga",     label_key = "Manga" },
     { id = "reading",   label_key = "Reading" },
+}
+
+-- Seldom used: offered in the menu, and shown as a filter that can be removed while they are active
+local MENU_FILTERS = {
     { id = "unread",    label_key = "Unread" },
     { id = "completed", label_key = "Completed" },
 }
@@ -45,6 +50,9 @@ local SORT_OPTIONS = {
     { id = "added",    label_key = "Added" },
 }
 
+-- The open browser: { plugin, menu, tab, search, count, scan_text }
+local current
+
 local function sortLabel(sort_id)
     for __, opt in ipairs(SORT_OPTIONS) do
         if opt.id == sort_id then return _(opt.label_key) end
@@ -52,422 +60,442 @@ local function sortLabel(sort_id)
     return _("Recent")
 end
 
-local function cardStatusText(card)
-    if card.status == "complete" then return _("Finished")
-    elseif card.status == "reading" then return _("In progress")
-    end
-    return _("New")
+local function queryCards(view, tab, search)
+    local s = view.plugin.settings
+    return view.plugin.index:queryCards({
+        tab = tab,
+        sort_by = s:get("default_sort", "recent"),
+        search = search,
+        fuzzy_grouping = s:get("fuzzy_grouping", true),
+    })
 end
 
-local function buildCardSubtitle(card)
-    local parts = {}
+local function subtitle(view)
+    if view.scan_text then return view.scan_text end
+    local count = view.count == 1 and _("1 item") or T("%1 items", view.count)
+    return count .. Components.SEPARATOR .. _("Sort by") .. ": "
+        .. sortLabel(view.plugin.settings:get("default_sort", "recent"))
+end
+
+local function setTab(view, tab)
+    view.tab = tab
+    view.plugin.settings:set("default_tab", tab)
+    view.plugin.settings:save()
+end
+
+--------------------------------------------------------------------------------
+-- Entries
+--------------------------------------------------------------------------------
+local function openCard(view, card)
     if card.type == "series" then
-        parts[#parts + 1] = T("%1/%2 read", card.completed_count or 0, card.total_count or 0)
-        parts[#parts + 1] = cardStatusText(card)
-        if (card.unread_count or 0) > 0 then
-            parts[#parts + 1] = (card.unread_count == 1) and _("1 new") or T("%1 new", card.unread_count)
-        end
+        SeriesView.show(view.plugin, card)
     else
-        parts[#parts + 1] = card.format_badge or "BOOK"
-        if card.status == "complete" then
-            parts[#parts + 1] = _("Finished")
-        elseif (card.progress_ratio or 0) > 0 then
-            parts[#parts + 1] = T("%1% read", math.floor((card.progress_ratio or 0) * 100 + 0.5))
-        else
-            parts[#parts + 1] = _("New")
-        end
+        view.plugin:openBookFile(card.path)
     end
-    return table.concat(parts, "  •  ")
 end
 
 local function showCardDetails(card)
-    local lines = {
-        card.title or "",
-        "",
-        T("Format: %1", card.format_badge or ""),
-        T("Status: %1", cardStatusText(card)),
-    }
+    local lines = {}
+    if card.author and card.author ~= "" then lines[#lines + 1] = T("Author: %1", card.author) end
     if card.type == "series" then
-        lines[#lines + 1] = T("Chapters / Volumes: %1", card.total_count or 0)
-        lines[#lines + 1] = T("%1/%2 read", card.completed_count or 0, card.total_count or 0)
-    end
-    if card.primary_dir and card.primary_dir ~= "" then
+        lines[#lines + 1] = T("Status: %1", Components.seriesSummary(card))
         lines[#lines + 1] = T("Folder: %1", card.primary_dir)
-    end
-    if card.path and card.path ~= "" then
+    else
+        lines[#lines + 1] = T("Status: %1", card.status == "reading"
+            and T("%1% read", Components.percent(card.progress_ratio)) or Components.statusText(card.status))
+        lines[#lines + 1] = T("Format: %1", card.format_badge)
         lines[#lines + 1] = T("File: %1", card.path)
     end
     UIManager:show(TextViewer:new{
-        title = card.title or _("Details"),
+        title = card.title,
         text = table.concat(lines, "\n"),
     })
 end
 
-function LibraryBrowser.show(plugin)
-    local s = plugin.settings
-    local active_tab = s:get("default_tab", "all")
-    local active_sort = s:get("default_sort", "recent")
-    local search_query = ""
-    local view_mode = s:get("view_mode", "grid")
-    local menu
-
-    -- If index is empty on first launch, trigger an automatic initial scan!
-    if plugin.index and plugin.index:getFileCount() == 0 then
-        local folders = s:getEffectiveFolders()
-        if #folders > 0 then
-            plugin:scanLibrarySync()
-        end
+local function showCardActions(view, card)
+    local dlg
+    local function action(text, fn)
+        return {{
+            text = text,
+            callback = function()
+                UIManager:close(dlg)
+                if fn then fn() end
+            end,
+        }}
     end
+    dlg = ButtonDialog:new{
+        title = card.title,
+        title_align = "center",
+        buttons = {
+            action(_("Open"), function() openCard(view, card) end),
+            action(_("Details"), function() showCardDetails(card) end),
+            action(_("Refresh cover"), function()
+                view.plugin.cover_cache:resolveCover(card, { force = true })
+                LibraryBrowser.refresh()
+            end),
+            action(_("Show in file manager"), function()
+                view.plugin:openInFileManager(card.representative_path)
+            end),
+            action(_("Cancel")),
+        },
+    }
+    UIManager:show(dlg)
+end
 
-    local function buildHeaderTitle()
-        local base = _("Biblioteca Visual")
-        if search_query ~= "" then
-            return string.format("%s  [%s]", base, search_query)
-        end
-        return base
+local function countBadge(card)
+    if card.status == "reading" and (card.completed_count or 0) > 0 then
+        return string.format("%d/%d", card.completed_count, card.total_count)
     end
+    return tostring(card.total_count)
+end
 
-    local function buildHeaderSubtitle(count)
-        return string.format("%d  •  %s: %s", count, _("Sort by"), sortLabel(active_sort))
-    end
-
-    local function buildMenuEntries()
-        local cards = plugin.index:queryCards({
-            tab = active_tab,
-            sort_by = active_sort,
-            search = search_query,
-            fuzzy_grouping = s:get("fuzzy_grouping", true),
-        })
-
-        local auto_covers = s:get("auto_extract_covers", true)
-        local entries = {}
-
-        for __, c in ipairs(cards) do
-            local card = c
-            local count_badge = nil
-            local status_badge = nil
-            local status_inverted = false
-
-            if card.type == "series" then
-                count_badge = string.format("%d/%d", card.completed_count or 0, card.total_count or 0)
-                if card.status == "complete" then
-                    status_badge = _("Finished")
-                    status_inverted = true
-                elseif (card.unread_count or 0) > 0 and card.status == "reading" then
-                    status_badge = (card.unread_count == 1) and _("1 new") or T("%1 new", card.unread_count)
-                elseif card.status == "new" then
-                    status_badge = _("New")
-                else
-                    status_badge = _("In progress")
-                end
-            else
-                if card.status == "complete" then
-                    status_badge = _("Finished")
-                    status_inverted = true
-                elseif (card.progress_ratio or 0) > 0 then
-                    status_badge = string.format("%d%%", math.floor(card.progress_ratio * 100 + 0.5))
-                else
-                    status_badge = _("New")
-                end
-            end
-
-            entries[#entries + 1] = {
-                text = card.title or "",
-                title = card.title,
-                subtitle = buildCardSubtitle(card),
-                format_badge = card.format_badge,
-                count_badge = count_badge,
-                status_badge = status_badge,
-                status_inverted = status_inverted,
-                progress_ratio = card.progress_ratio or 0,
-                resolve_cover = function()
-                    if not plugin.cover_cache then return nil end
-                    return plugin.cover_cache:resolveCover(card, {
-                        cache_only = not auto_covers,
-                    })
-                end,
-                callback = function()
-                    if card.type == "series" then
-                        SeriesView.show(plugin, card, function()
-                            if menu then
-                                local refreshed, count = buildMenuEntries()
-                                menu:switchItemTable(buildHeaderTitle(), refreshed, -1, nil, buildHeaderSubtitle(count))
-                            end
-                        end)
-                    elseif card.path then
-                        if menu then UIManager:close(menu) end
-                        plugin:openBookFile(card.path)
-                    end
-                end,
-                hold_callback = function()
-                    local dlg
-                    local btns = {
-                        {{
-                            text = _("Open"),
-                            callback = function()
-                                UIManager:close(dlg)
-                                if card.type == "series" then
-                                    SeriesView.show(plugin, card)
-                                elseif card.path then
-                                    if menu then UIManager:close(menu) end
-                                    plugin:openBookFile(card.path)
-                                end
-                            end,
-                        }},
-                        {{
-                            text = _("Details"),
-                            callback = function()
-                                UIManager:close(dlg)
-                                showCardDetails(card)
-                            end,
-                        }},
-                        {{
-                            text = _("Refresh cover"),
-                            callback = function()
-                                UIManager:close(dlg)
-                                if plugin.cover_cache then
-                                    plugin.cover_cache:resolveCover(card, { force = true })
-                                end
-                                if menu then
-                                    local refreshed, count = buildMenuEntries()
-                                    menu:switchItemTable(buildHeaderTitle(), refreshed, -1, nil, buildHeaderSubtitle(count))
-                                end
-                            end,
-                        }},
-                    }
-                    if card.primary_dir and card.primary_dir ~= "" then
-                        btns[#btns + 1] = {{
-                            text = _("Show in file manager"),
-                            callback = function()
-                                UIManager:close(dlg)
-                                if menu then UIManager:close(menu) end
-                                plugin:openInFileManager(card.primary_dir)
-                            end,
-                        }}
-                    end
-                    btns[#btns + 1] = {{
-                        text = _("Cancel"),
-                        callback = function() UIManager:close(dlg) end,
-                    }}
-                    dlg = ButtonDialog:new{
-                        title = card.title,
-                        buttons = btns,
-                    }
-                    UIManager:show(dlg)
-                end,
-            }
-        end
-
-        return entries, #cards
-    end
-
-    local function refreshMenu(reset_page)
-        if not menu then return end
-        local entries, count = buildMenuEntries()
-        menu.view_mode = view_mode
-        menu:switchItemTable(buildHeaderTitle(), entries, reset_page and 1 or -1, nil, buildHeaderSubtitle(count))
-    end
-
-    local function openSearchDialog()
-        local dlg
-        dlg = InputDialog:new{
-            title = _("Search library"),
-            description = _("Search title, series, or folder…"),
-            input = search_query,
-            buttons = {{
-                {
-                    text = _("Clear search"),
-                    callback = function()
-                        UIManager:close(dlg)
-                        search_query = ""
-                        refreshMenu(true)
-                    end,
-                },
-                {
-                    text = _("Cancel"),
-                    callback = function() UIManager:close(dlg) end,
-                },
-                {
-                    text = _("Search"),
-                    is_enter_default = true,
-                    callback = function()
-                        search_query = (dlg:getInputText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-                        UIManager:close(dlg)
-                        refreshMenu(true)
-                    end,
-                },
-            }},
+local function buildEntries(view)
+    local cards = queryCards(view, view.tab, view.search)
+    view.count = #cards
+    local cache = view.plugin.cover_cache
+    local auto_covers = view.plugin.settings:get("auto_extract_covers", true)
+    local entries = {}
+    for i = 1, #cards do
+        local card = cards[i]
+        local is_series = card.type == "series"
+        entries[i] = {
+            text = card.title,
+            title = card.title,
+            subtitle = is_series and Components.seriesSummary(card) or Components.bookSummary(card),
+            placeholder = is_series and (card.items[1].ext or ""):upper() or card.format_badge,
+            -- A cover only gets what cannot be guessed: the format of a book, the size of a series
+            format_badge = not is_series and card.format_badge or nil,
+            count_badge = is_series and countBadge(card) or nil,
+            status_badge = card.status == "complete" and _("Finished") or nil,
+            progress_ratio = card.progress_ratio or 0,
+            peek_cover = function()
+                local path, pending = cache:resolveCover(card, { cache_only = true })
+                return path, pending and auto_covers
+            end,
+            resolve_cover = function() return cache:resolveCover(card) end,
+            callback = function() openCard(view, card) end,
+            hold_callback = function() showCardActions(view, card) end,
         }
-        UIManager:show(dlg)
-        dlg:onShowKeyboard()
     end
+    return entries
+end
 
-    local function openOptionsDialog()
-        local dlg
-        local sort_buttons = {}
-        for __, opt in ipairs(SORT_OPTIONS) do
-            local o = opt
-            local prefix = (active_sort == o.id) and "● " or "○ "
-            sort_buttons[#sort_buttons + 1] = {
-                text = prefix .. _(o.label_key),
+--------------------------------------------------------------------------------
+-- Search, options and empty pages
+--------------------------------------------------------------------------------
+local function setSearch(view, text)
+    view.search = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    -- Found only outside the current tab: show it anyway instead of an empty page
+    if view.search ~= "" and view.tab ~= "all"
+        and #queryCards(view, view.tab, view.search) == 0 and #queryCards(view, "all", view.search) > 0 then
+        setTab(view, "all")
+    end
+    LibraryBrowser.refresh(1)
+end
+
+local function openSearchDialog(view)
+    local dlg
+    dlg = InputDialog:new{
+        title = _("Search library"),
+        input = view.search,
+        input_hint = _("Title, series, author or folder"),
+        buttons = {{
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = function() UIManager:close(dlg) end,
+            },
+            {
+                text = _("Search"),
+                is_enter_default = true,
                 callback = function()
+                    local text = dlg:getInputText()
                     UIManager:close(dlg)
-                    active_sort = o.id
-                    s:set("default_sort", active_sort)
-                    s:save()
-                    refreshMenu(true)
+                    setSearch(view, text)
                 end,
-            }
-        end
+            },
+        }},
+    }
+    UIManager:show(dlg)
+    dlg:onShowKeyboard()
+end
 
-        dlg = ButtonDialog:new{
-            title = _("Biblioteca Visual") .. " — " .. _("Options"),
+local function openOptionsDialog(view)
+    local s = view.plugin.settings
+    local dlg
+    local function button(text, fn, checked_func)
+        return {
+            text = text,
+            checked_func = checked_func,
+            callback = function()
+                UIManager:close(dlg)
+                if fn then fn() end
+            end,
+        }
+    end
+    local sort = {}
+    for i, opt in ipairs(SORT_OPTIONS) do
+        sort[i] = button(_(opt.label_key), function()
+            s:set("default_sort", opt.id)
+            s:save()
+            LibraryBrowser.refresh(1)
+        end, function() return s:get("default_sort", "recent") == opt.id end)
+    end
+    local filters = {}
+    for i, filter in ipairs(MENU_FILTERS) do
+        filters[i] = button(_(filter.label_key), function()
+            setTab(view, view.tab == filter.id and "all" or filter.id)
+            LibraryBrowser.refresh(1)
+        end, function() return view.tab == filter.id end)
+    end
+    dlg = ButtonDialog:new{
+        title = _("Library options"),
+        title_align = "center",
+        buttons = {
+            { { text = _("Sort by"), enabled = false } },
+            { sort[1], sort[2] },
+            { sort[3], sort[4] },
+            {},
+            filters,
+            {},
+            { button(T("View mode: %1", s:get("view_mode") == "grid" and _("Grid") or _("List")), function()
+                s:set("view_mode", s:get("view_mode") == "grid" and "list" or "grid")
+                s:save()
+                LibraryBrowser.refresh(1)
+            end) },
+            { button(_("Rescan now"), function()
+                view.plugin:scanLibraryAsync(function() LibraryBrowser.refresh() end)
+            end) },
+            { button(_("Library settings"), function()
+                SettingsMenu.showSettingsDialog(view.plugin, function() LibraryBrowser.refresh(1) end)
+            end) },
+            { button(_("Close")) },
+        },
+    }
+    UIManager:show(dlg)
+end
+
+-- What to show, and above all what to do next, when there is nothing to list.
+local function emptyState(view)
+    local plugin = view.plugin
+    local show_all = { text = _("Show all"), callback = function()
+        view.search = ""
+        setTab(view, "all")
+        LibraryBrowser.refresh(1)
+    end }
+    if view.search ~= "" then
+        return {
+            text = _("Nothing matches your search."),
             buttons = {
-                {{
-                    text = "🔍 " .. _("Search library"),
-                    callback = function()
-                        UIManager:close(dlg)
-                        openSearchDialog()
-                    end,
-                }},
-                { sort_buttons[1], sort_buttons[2] },
-                { sort_buttons[3], sort_buttons[4] },
-                {{
-                    text = (view_mode == "grid")
-                        and (_("View mode") .. ": " .. _("List"))
-                        or (_("View mode") .. ": " .. _("Grid")),
-                    callback = function()
-                        UIManager:close(dlg)
-                        view_mode = (view_mode == "grid") and "list" or "grid"
-                        s:set("view_mode", view_mode)
-                        s:save()
-                        refreshMenu(true)
-                    end,
-                }},
-                {{
-                    text = _("Library folders") .. " / " .. _("Add folder…"),
-                    callback = function()
-                        UIManager:close(dlg)
-                        SettingsMenu.showFolderManagerDialog(plugin, function()
-                            refreshMenu(true)
-                        end)
-                    end,
-                }},
-                {{
-                    text = "↻ " .. _("Rescan now"),
-                    callback = function()
-                        UIManager:close(dlg)
-                        plugin:scanLibraryAsync(function()
-                            refreshMenu(false)
-                        end)
-                    end,
-                }},
-                {{
-                    text = _("Close"),
-                    callback = function() UIManager:close(dlg) end,
-                }},
+                { text = _("Clear search"), callback = function() setSearch(view, "") end },
+                view.tab ~= "all" and show_all or nil,
             },
         }
-        UIManager:show(dlg)
+    elseif plugin.index:getFileCount() > 0 then
+        return { text = _("There is nothing in this section yet."), buttons = { show_all } }
+    elseif view.scan_text then
+        return { text = view.scan_text }
     end
-
-    -- Top Filter Tab Strip: Todo | Libros | Manga | Leyendo | No leídos | Terminados
-    local function buildFilterTabBar(avail_w)
-        local pad_h = Screen:scaleBySize(6)
-        local pad_v = Screen:scaleBySize(6)
-        local gap = Screen:scaleBySize(4)
-        local usable_w = math.max(120, avail_w - pad_h * 2)
-        local num_tabs = #FILTER_TABS
-        local tab_w = math.floor((usable_w - gap * (num_tabs - 1)) / num_tabs)
-
-        local row = { align = "center" }
-        for i, tab in ipairs(FILTER_TABS) do
-            local t_id = tab.id
-            local is_active = (active_tab == t_id)
-            if i > 1 then
-                row[#row + 1] = HorizontalSpan:new{ width = gap }
-            end
-            local btn = Button:new{
-                text = _(tab.label_key),
-                width = tab_w,
-                bordersize = is_active and math.max(2, Screen:scaleBySize(2)) or 1,
-                radius = Screen:scaleBySize(4),
-                padding_v = Screen:scaleBySize(5),
-                padding_h = Screen:scaleBySize(2),
-                text_font_size = 13,
-                text_font_bold = is_active,
-                callback = function()
-                    if active_tab ~= t_id then
-                        active_tab = t_id
-                        s:set("default_tab", active_tab)
-                        s:save()
-                        refreshMenu(true)
-                    end
-                end,
-            }
-            if is_active then
-                btn = FrameContainer:new{
-                    bordersize = 0,
-                    padding = 0,
-                    margin = 0,
-                    background = Blitbuffer.COLOR_GRAY_E or Blitbuffer.COLOR_LIGHT_GRAY,
-                    btn,
-                }
-            end
-            row[#row + 1] = btn
-        end
-
-        return VerticalGroup:new{
-            align = "left",
-            FrameContainer:new{
-                width = avail_w,
-                padding_top = pad_v,
-                padding_bottom = pad_v,
-                padding_left = pad_h,
-                padding_right = pad_h,
-                bordersize = 0,
-                background = Blitbuffer.COLOR_WHITE,
-                HorizontalGroup:new(row),
-            },
-            LineWidget:new{
-                dimen = Geom:new{ w = avail_w, h = math.max(1, Screen:scaleBySize(1)) },
-                background = Blitbuffer.COLOR_GRAY,
-            },
+    local add_folder = { text = _("Add folder…"), callback = function()
+        SettingsMenu.promptAddFolder(plugin, function() LibraryBrowser.refresh(1) end)
+    end }
+    if #plugin.settings:getEffectiveFolders() == 0 then
+        return {
+            text = _("No library folders configured.") .. "\n\n"
+                .. _("Add a folder with your books or manga to get started."),
+            buttons = { add_folder },
         }
     end
+    return {
+        text = _("No books or manga were found in your folders."),
+        buttons = {
+            add_folder,
+            { text = _("Rescan now"), callback = function()
+                plugin:scanLibraryAsync(function() LibraryBrowser.refresh(1) end)
+            end },
+        },
+    }
+end
 
-    local initial_entries, initial_count = buildMenuEntries()
-    local folders = s:getEffectiveFolders()
-    local empty_msg = (#folders == 0)
-        and (_("No library folders configured.") .. "\n\n" .. _("Add a folder in Biblioteca Visual settings to scan your books and manga."))
-        or _("No items match the current filter.")
+-- The Komga plugin is only registered in the file manager or reader while it is enabled.
+local function hasKomga(view)
+    local ui = view.plugin.ui
+    return ui ~= nil and ui.komga ~= nil
+end
 
-    menu = LibraryGridMenu:new{
-        title = buildHeaderTitle(),
-        subtitle = buildHeaderSubtitle(initial_count),
-        item_table = initial_entries,
-        view_mode = view_mode,
-        columns = s:get("grid_columns", 3),
-        grid_rows = s:get("grid_rows", 3),
-        list_rows = s:get("list_rows", 7),
-        top_banner_builder = buildFilterTabBar,
-        empty_message = empty_msg,
-        title_bar_left_icon = "appbar.menu",
-        onLeftButtonTap = openOptionsDialog,
-        search_callback = function(text)
-            search_query = tostring(text or ""):gsub("^%s+", ""):gsub("%s+$", "")
-            refreshMenu(true)
+-- The library stays open right below, so that closing Komga comes back to it.
+local function openKomga()
+    UIManager:broadcastEvent(Event:new("KomgaBrowse"))
+end
+
+-- Filter tabs and the way to Komga, plus the active filters with their number of results.
+local function buildBanner(view, avail_w)
+    local pad = Screen:scaleBySize(7)
+    local width = avail_w - 2 * pad
+    local tabs = {}
+    for i, tab in ipairs(FILTER_TABS) do
+        tabs[i] = { id = tab.id, text = _(tab.label_key) }
+    end
+    local function onSelect(id)
+        setTab(view, id)
+        LibraryBrowser.refresh(1)
+    end
+    local strip
+    if hasKomga(view) then
+        -- Set apart from the tabs: it leads to another screen
+        local gap = Screen:scaleBySize(16)
+        local komga_w = math.floor((width - gap) / (#tabs + 1))
+        strip = HorizontalGroup:new{
+            align = "center",
+            Components.tabStrip(tabs, view.tab, width - gap - komga_w, onSelect),
+            HorizontalSpan:new{ width = gap },
+            Components.tabStrip({ { id = "komga", text = _("Komga") } }, nil, komga_w, openKomga),
+        }
+    else
+        strip = Components.tabStrip(tabs, view.tab, width, onSelect)
+    end
+    local group = VerticalGroup:new{ align = "center", strip }
+    local function addChip(label, on_clear)
+        local text = view.count == 1 and T("Filter: «%1» · 1 result", label)
+            or T("Filter: «%1» · %2 results", label, view.count)
+        table.insert(group, VerticalSpan:new{ width = pad })
+        table.insert(group, Components.filterChip(text, width, on_clear))
+    end
+    for __, filter in ipairs(MENU_FILTERS) do
+        if view.tab == filter.id then addChip(_(filter.label_key), function() onSelect("all") end) end
+    end
+    if view.search ~= "" then
+        addChip(view.search, function() setSearch(view, "") end)
+    end
+    return VerticalGroup:new{
+        align = "left",
+        CenterContainer:new{
+            dimen = Geom:new{ w = avail_w, h = group:getSize().h + 2 * pad },
+            group,
+        },
+        LineWidget:new{
+            dimen = Geom:new{ w = avail_w, h = Screen:scaleBySize(1) },
+            background = Blitbuffer.COLOR_GRAY,
+        },
+    }
+end
+
+--------------------------------------------------------------------------------
+-- Public API
+--------------------------------------------------------------------------------
+function LibraryBrowser.isShown()
+    return current ~= nil
+end
+
+-- Rebuild the open browser. page: 1 to go back to the first page, nil to stay on the current one.
+function LibraryBrowser.refresh(page)
+    local view = current
+    if not view then return end
+    local s, menu = view.plugin.settings, view.menu
+    menu.view_mode = s:get("view_mode", "grid")
+    menu.columns = s:get("grid_columns", 3)
+    menu.grid_rows = s:get("grid_rows", 2)
+    menu.list_rows = s:get("list_rows", 7)
+    local entries = buildEntries(view)
+    menu:switchItemTable(_("Visual Library"), entries, page or -1, nil, subtitle(view))
+    SeriesView.refresh()
+end
+
+-- State to reopen the library exactly as it is now, or nil when it is closed.
+function LibraryBrowser.captureState()
+    if not current then return nil end
+    return {
+        tab = current.tab,
+        page = current.menu.page,
+        search = current.search,
+        series = SeriesView.captureState(),
+    }
+end
+
+-- Close the series view and the browser. Nothing of the library is left on the window stack.
+-- owner: only when it was opened by this plugin instance (optional)
+function LibraryBrowser.closeAll(owner)
+    if owner and not (current and current.plugin == owner) then return end
+    SeriesView.close()
+    if current then UIManager:close(current.menu) end
+end
+
+local function startScan(view)
+    -- Every slice of a first scan would otherwise look like an empty library
+    local empty = view.plugin.index:getFileCount() == 0
+    if empty then
+        view.scan_text = _("Scanning library…")
+        LibraryBrowser.refresh()
+    end
+    local shown_at = 0
+    local started = view.plugin:startBackgroundScan{
+        on_progress = function(total)
+            if current ~= view or not empty or os.time() - shown_at < 2 then return end
+            shown_at = os.time()
+            view.scan_text = T("Scanning library… (%1 files)", total)
+            LibraryBrowser.refresh()
         end,
-        is_borderless = true,
-        is_popout = false,
-        width = Screen:getWidth(),
-        height = Screen:getHeight(),
-        covers_fullscreen = true,
-        close_callback = function()
-            UIManager:close(menu)
+        on_done = function(stats)
+            if current ~= view then return end
+            view.scan_text = nil
+            if empty or stats.changed then LibraryBrowser.refresh() end
         end,
     }
-    UIManager:show(menu)
+    if not started and view.scan_text then
+        view.scan_text = nil
+        LibraryBrowser.refresh()
+    end
+end
+
+-- restore: state from captureState(), when coming back from a book
+function LibraryBrowser.show(plugin, restore)
+    if current then return end
+    local s = plugin.settings
+    local view = {
+        plugin = plugin,
+        tab = restore and restore.tab or s:get("default_tab", "all"),
+        search = restore and restore.search or "",
+        count = 0,
+    }
+    local entries = buildEntries(view)
+    if #entries == 0 and view.tab ~= "all" and view.search == "" then
+        -- The last tab used has been emptied since: do not open on a blank page
+        view.tab = "all"
+        entries = buildEntries(view)
+    end
+    current = view
+
+    view.menu = LibraryGridMenu:new{
+        name = "preader_library_browser",
+        title = _("Visual Library"),
+        subtitle = subtitle(view),
+        item_table = entries,
+        view_mode = s:get("view_mode", "grid"),
+        columns = s:get("grid_columns", 3),
+        grid_rows = s:get("grid_rows", 2),
+        list_rows = s:get("list_rows", 7),
+        start_page = restore and restore.page,
+        top_banner_builder = function(avail_w) return buildBanner(view, avail_w) end,
+        empty_state = function() return emptyState(view) end,
+        title_bar_left_icon = "appbar.menu",
+        onLeftButtonTap = function() openOptionsDialog(view) end,
+        on_search = function() openSearchDialog(view) end,
+        search_callback = function(text) setSearch(view, text) end,
+        on_covers_done = function() plugin.cover_cache:flushIndex() end,
+        on_closed = function()
+            if current ~= view then return end
+            current = nil
+            plugin:cancelBackgroundScan()
+            plugin.cover_cache:flushIndex()
+        end,
+    }
+    UIManager:show(view.menu)
+
+    if restore and restore.series then
+        local card = plugin.index:findSeriesCard(restore.series.path)
+        if card then SeriesView.show(plugin, card, restore.series) end
+    end
+    if not restore or plugin:isScanDue() then startScan(view) end
 end
 
 return LibraryBrowser

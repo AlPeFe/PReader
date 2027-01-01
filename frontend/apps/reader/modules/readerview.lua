@@ -281,6 +281,10 @@ function ReaderView:paintTo(bb, x, y)
             kaleido_meta = self.document:getLastDrawnKaleidoMeta()
         end
 
+        if not kaleido_meta then
+            self._preader_last_meta = nil
+        end
+
         if kaleido_meta or (self.page_scroll and self._scroll_has_color) then
             local has_color = (kaleido_meta and kaleido_meta.is_colored) or (self.page_scroll and self._scroll_has_color)
             if has_color then
@@ -409,10 +413,18 @@ function ReaderView:drawPageSurround(bb, x, y)
     end
 end
 
+-- Reflowed & optimized pages are drawn without updating it, don't let them inherit it from an older page.
+function ReaderView:clearLastDrawnKaleidoMeta()
+    if self.document.clearLastDrawnKaleidoMeta then
+        self.document:clearLastDrawnKaleidoMeta()
+    end
+end
+
 function ReaderView:drawScrollPages(bb, x, y)
     local pos = Geom:new{x = x , y = y}
     self._scroll_has_color = false
     for page, state in ipairs(self.page_states) do
+        self:clearLastDrawnKaleidoMeta()
         self.document:drawPage(
             bb,
             pos.x + state.offset.x,
@@ -496,6 +508,7 @@ function ReaderView:drawPageGap(bb, x, y)
 end
 
 function ReaderView:drawSinglePage(bb, x, y)
+    self:clearLastDrawnKaleidoMeta()
     self.document:drawPage(
         bb,
         x + self.state.offset.x,
@@ -971,8 +984,10 @@ function ReaderView:drawSpreadIndicator(bb, x, y, text)
     local margin = Screen:scaleBySize(8)
     local box_w = math.floor(sz.w + pad_x * 2)
     local box_h = math.floor(sz.h + pad_y * 2)
-    local bx = math.floor(math.max(x, x + self.dimen.w - box_w - margin))
-    local by = math.floor(y + margin)
+    -- Bottom left, above the footer: the top right corner belongs to the dogear, and the top left one to ReaderFlipping.
+    local footer_h = self.footer_visible and self.footer:getHeight() or 0
+    local bx = math.floor(x + margin)
+    local by = math.floor(math.max(y, y + self.dimen.h - footer_h - box_h - margin))
     bb:paintRect(bx, by, box_w, box_h, Blitbuffer.COLOR_WHITE)
     bb:paintBorder(bx, by, box_w, box_h, 1, Blitbuffer.COLOR_BLACK, 0)
     widget:paintTo(bb, bx + pad_x, by + pad_y)

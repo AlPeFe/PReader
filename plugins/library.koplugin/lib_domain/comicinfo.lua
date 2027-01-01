@@ -10,7 +10,9 @@ local ComicInfo = {}
 ComicInfo.MAX_CD_BYTES = 2 * 1024 * 1024     -- 2 MB central directory cap
 ComicInfo.MAX_ENTRIES = 2000                  -- max ZIP entries inspected
 ComicInfo.MAX_XML_BYTES = 64 * 1024           -- 64 KB ComicInfo.xml / OPF cap
+ComicInfo.MAX_OPF_BYTES = 512 * 1024          -- 512 KB EPUB package document cap
 ComicInfo.MAX_COVER_BYTES = 8 * 1024 * 1024   -- 8 MB cover image extraction cap
+ComicInfo.MAX_COVER_PIXELS = 40 * 1000 * 1000 -- 40 MP decoded image cap (decompression bomb guard)
 
 local IMAGE_EXTS = {
     jpg = true,
@@ -268,22 +270,30 @@ function ComicInfo.readZipEntry(zip_path, entry, max_bytes)
     return inflateRaw(raw, entry.uncomp_size, limit)
 end
 
--- Safe XML entity unescape (basic XML entities only — zero entity expansion attacks).
+local function utf8Char(code)
+    if not code or code < 32 or code > 0x10FFFF or (code >= 0xD800 and code <= 0xDFFF) then return "" end
+    if code < 0x80 then
+        return string.char(code)
+    elseif code < 0x800 then
+        return string.char(0xC0 + math.floor(code / 64), 0x80 + code % 64)
+    elseif code < 0x10000 then
+        return string.char(0xE0 + math.floor(code / 4096), 0x80 + math.floor(code / 64) % 64, 0x80 + code % 64)
+    end
+    return string.char(0xF0 + math.floor(code / 262144), 0x80 + math.floor(code / 4096) % 64,
+        0x80 + math.floor(code / 64) % 64, 0x80 + code % 64)
+end
+
+local XML_ENTITIES = { amp = "&", lt = "<", gt = ">", quot = '"', apos = "'" }
+
+-- Safe XML entity unescape in a single pass (predefined and numeric entities only, no expansion attacks).
 local function unescapeXml(s)
     if type(s) ~= "string" then return "" end
-    local map = {
-        amp = "&",
-        lt = "<",
-        gt = ">",
-        quot = '"',
-        apos = "'",
-    }
-    return (s:gsub("&([a-zA-Z]+);", map):gsub("&#(%d+);", function(n)
-        local code = tonumber(n)
-        if code and code >= 32 and code <= 126 then
-            return string.char(code)
-        end
-        return ""
+    return (s:gsub("&(#?[xX]?%w+);", function(ent)
+        local hex = ent:match("^#[xX](%x+)$")
+        if hex then return utf8Char(tonumber(hex, 16)) end
+        local dec = ent:match("^#(%d+)$")
+        if dec then return utf8Char(tonumber(dec)) end
+        return XML_ENTITIES[ent]
     end))
 end
 
@@ -341,6 +351,75 @@ function ComicInfo.readFromCbz(cbz_path)
     return ComicInfo.parseXml(xml)
 end
 
+local function findEntry(entries, name)
+    for _, e in ipairs(entries) do
+        if e.name == name then return e end
+    end
+    return nil
+end
+
+local function xmlAttr(tag, name)
+    local v = tag:match("%f[%w]" .. name .. '%s*=%s*"([^"]*)"') or tag:match("%f[%w]" .. name .. "%s*=%s*'([^']*)'")
+    return v and unescapeXml(v) or nil
+end
+
+-- Resolve an href relative to the OPF document into a ZIP entry name.
+local function resolveHref(opf_name, href)
+    href = href:gsub("[#?].*$", ""):gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end)
+    local parts = {}
+    for seg in ((opf_name:match("^(.*/)") or "") .. href):gmatch("[^/]+") do
+        if seg == ".." then
+            parts[#parts] = nil
+        elseif seg ~= "." then
+            parts[#parts + 1] = seg
+        end
+    end
+    return table.concat(parts, "/")
+end
+
+-- Read title, author and declared cover from an EPUB package document (bounded, never expands entities).
+function ComicInfo.readEpubPackage(epub_path, entries)
+    entries = entries or ComicInfo.listZipEntries(epub_path)
+    if not entries then return nil end
+    local container = findEntry(entries, "META-INF/container.xml")
+    local xml = container and ComicInfo.readZipEntry(epub_path, container, ComicInfo.MAX_XML_BYTES)
+    local opf_name = xml and xml:match("<[%w:]*rootfile%s[^>]*full%-path%s*=%s*[\"']([^\"']+)[\"']")
+    local opf_entry = opf_name and findEntry(entries, unescapeXml(opf_name))
+    local opf = opf_entry and ComicInfo.readZipEntry(epub_path, opf_entry, ComicInfo.MAX_OPF_BYTES)
+    if not opf then return nil end
+
+    local authors = {}
+    for value in opf:gmatch("<dc:creator[^>]*>(.-)</dc:creator%s*>") do
+        value = unescapeXml(value):gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+        if value ~= "" and #authors < 3 then authors[#authors + 1] = value end
+    end
+
+    -- EPUB 3 marks the cover with properties="cover-image", EPUB 2 with <meta name="cover" content="id"/>
+    local cover_id, cover_href
+    for tag in opf:gmatch("<[%w:]*meta%s[^>]*>") do
+        if xmlAttr(tag, "name") == "cover" then
+            cover_id = xmlAttr(tag, "content")
+            break
+        end
+    end
+    for tag in opf:gmatch("<[%w:]*item%s[^>]*>") do
+        local props = " " .. (xmlAttr(tag, "properties") or "") .. " "
+        if props:find(" cover-image ", 1, true) then
+            cover_href = xmlAttr(tag, "href")
+            break
+        elseif cover_id and xmlAttr(tag, "id") == cover_id then
+            cover_href = xmlAttr(tag, "href")
+        end
+    end
+
+    local title = extractXmlTag(opf, "dc:title")
+    return {
+        title = title and title:gsub("%s+", " ") or nil,
+        author = #authors > 0 and table.concat(authors, ", ") or nil,
+        cover_name = cover_href and resolveHref(opf_entry.name, cover_href) or nil,
+    }
+end
+
 -- Natural key for sorting archive image pages (0001.jpg < 0002.jpg < 0010.jpg).
 local function naturalKey(s)
     return (tostring(s or ""):lower():gsub("%d+", function(d)
@@ -363,6 +442,44 @@ function ComicInfo.detectImageFormat(bytes)
     return nil
 end
 
+-- Read image dimensions from the header alone. Returns `width, height`, or nil when unknown.
+function ComicInfo.imageDimensions(bytes)
+    local fmt = ComicInfo.detectImageFormat(bytes)
+    local function be16(pos)
+        local a, b = bytes:byte(pos, pos + 1)
+        return b and a * 256 + b or nil
+    end
+    if fmt == "png" and #bytes >= 24 then
+        return be16(17) * 65536 + be16(19), be16(21) * 65536 + be16(23)
+    elseif fmt == "gif" then
+        return u16(bytes, 7), u16(bytes, 9)
+    elseif fmt == "jpg" then
+        local pos = 3
+        while pos + 8 <= #bytes do
+            if bytes:byte(pos) ~= 0xFF then return nil end
+            local marker = bytes:byte(pos + 1)
+            if marker == 0xFF then
+                pos = pos + 1 -- fill byte
+            elseif marker >= 0xC0 and marker <= 0xCF and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
+                return be16(pos + 7), be16(pos + 5)
+            else
+                pos = pos + 2 + be16(pos + 2)
+            end
+        end
+    elseif fmt == "webp" and #bytes >= 30 then
+        local kind = bytes:sub(13, 16)
+        if kind == "VP8X" then
+            return 1 + u16(bytes, 25) + bytes:byte(27) * 65536, 1 + u16(bytes, 28) + bytes:byte(30) * 65536
+        elseif kind == "VP8 " then
+            return u16(bytes, 27) % 16384, u16(bytes, 29) % 16384
+        elseif kind == "VP8L" then
+            local bits = u32(bytes, 22)
+            return 1 + bits % 16384, 1 + math.floor(bits / 16384) % 16384
+        end
+    end
+    return nil
+end
+
 -- Extract the first/cover image bytes from a CBZ or EPUB archive safely.
 -- Returns `bytes, ext` or `nil, err`.
 function ComicInfo.extractCoverImage(archive_path)
@@ -371,6 +488,9 @@ function ComicInfo.extractCoverImage(archive_path)
 
     local is_epub = archive_path:lower():sub(-5) == ".epub"
     local candidates = {}
+    -- The cover declared by the book itself beats any filename guess ("cover_publisher_logo.png"...)
+    local opf = is_epub and ComicInfo.readEpubPackage(archive_path, entries) or nil
+    local declared_cover = opf and opf.cover_name or nil
 
     for _, e in ipairs(entries) do
         local low = e.name:lower()
@@ -379,7 +499,9 @@ function ComicInfo.extractCoverImage(archive_path)
             local ext = base:match("%.([^%.]+)$")
             if ext and IMAGE_EXTS[ext] and e.uncomp_size > 0 and e.uncomp_size <= ComicInfo.MAX_COVER_BYTES then
                 local priority = 50
-                if base:find("cover", 1, true) then
+                if e.name == declared_cover then
+                    priority = 1
+                elseif base:find("cover", 1, true) then
                     priority = 10
                 elseif low:find("cover", 1, true) then
                     priority = 20

@@ -8,8 +8,15 @@ local KomgaParse = require("api/komga_parse")
 local L10n = require("common/l10n")
 local _ = L10n.t
 
+local Messages = require("common/messages")
+
 local ReaderBridge = {}
 ReaderBridge.__index = ReaderBridge
+
+-- "This is the last chapter" is remembered this long before asking the server again.
+ReaderBridge.NO_NEXT_TTL = 6 * 3600
+-- At most this many series are looked up on the server while resolving "Continue reading".
+local MAX_NEXT_LOOKUPS = 2
 
 local function safeLogger()
     local ok, logger = pcall(require, "logger")
@@ -43,8 +50,12 @@ function ReaderBridge:resolveNextBook(book_id, is_online)
         local next_b = self.cache:getNext(book_id)
         if type(next_b) == "table" then
             return next_b
-        elseif next_b == false and not is_online then
-            return nil
+        elseif next_b == false then
+            local entry = self.cache:getBook(book_id)
+            local age = os.time() - (entry and tonumber(entry.next_checked) or 0)
+            if not is_online or (age >= 0 and age < ReaderBridge.NO_NEXT_TTL) then
+                return nil
+            end
         end
 
         -- Offline neighbor scan in cached series
@@ -80,7 +91,7 @@ function ReaderBridge:resolveNextBook(book_id, is_online)
     return nil
 end
 
--- Resolve next N chapters starting after `book_id` and enqueue missing ones into DownloadQueue.
+-- Enqueue what is missing among the next N chapters after `book_id`, leaving out those already read.
 -- Non-blocking: only enqueues (caller schedules queue drain asynchronously via UIManager).
 function ReaderBridge:prefetchNextChapters(book_id, count, is_online)
     count = tonumber(count) or (self.settings and self.settings:get("auto_prefetch_next", 0)) or 0
@@ -111,7 +122,7 @@ function ReaderBridge:prefetchNextChapters(book_id, count, is_online)
         if found_idx then
             for j = found_idx + 1, math.min(#all_series_books, found_idx + count) do
                 local nxt = all_series_books[j]
-                if not self.cache:getLocalPath(nxt.id) then
+                if nxt.completed ~= true and not self.cache:getLocalPath(nxt.id) then
                     candidates[#candidates + 1] = nxt
                 end
             end
@@ -121,10 +132,10 @@ function ReaderBridge:prefetchNextChapters(book_id, count, is_online)
     -- Fallback: walk /next links if series list wasn't available
     if #candidates == 0 then
         local cursor = book_id
-        for _i = 1, count do
+        for __ = 1, count do
             local nxt = self:resolveNextBook(cursor, is_online)
             if not nxt then break end
-            if not self.cache:getLocalPath(nxt.id) then
+            if nxt.completed ~= true and not self.cache:getLocalPath(nxt.id) then
                 candidates[#candidates + 1] = nxt
             end
             cursor = nxt.id
@@ -183,129 +194,85 @@ function ReaderBridge:cleanupFinishedChapters(series_id, current_book_id, keep_r
     return { deleted = #deleted_paths, paths = deleted_paths }
 end
 
--- Smart Continue Reading resolver (works 100% offline AND online!).
--- Finds the most recently read/in-progress manga:
---   1. In-progress downloaded chapter -> "resume" (instant 1-tap open!)
---   2. Completed chapter whose next chapter is downloaded -> "next_chapter" (auto-open next!)
---   3. Online fallback -> remote next chapter, Keep Reading (in-progress), or On Deck
---   4. Offline fallback -> first unread downloaded chapter ready to start
-function ReaderBridge:resolveContinueReading(is_online)
-    local recent = self.cache and self.cache:getRecentReadBooks() or {}
-    local online_next_candidate = nil
+-- Next chapter that is still unread, following only what is already cached after the first hop.
+function ReaderBridge:_nextUnread(book_id, allow_network)
+    local next_b = self:resolveNextBook(book_id, allow_network)
+    local hops = 0
+    while next_b and next_b.completed and hops < 200 do
+        next_b = self:resolveNextBook(next_b.id, false)
+        hops = hops + 1
+    end
+    return next_b
+end
 
-    for idx, book in ipairs(recent) do
-        local series = (book.seriesId and book.seriesId ~= "" and self.cache) and self.cache:getSeries(book.seriesId) or nil
-        if not book.completed then
-            local lp = self.cache and self.cache:getLocalPath(book.id) or nil
-            if lp then
-                return {
-                    mode = "resume",
-                    book = book,
-                    local_path = lp,
-                    series = series,
-                    is_downloaded = true,
-                    online = false,
-                }
-            elseif is_online and idx == 1 and not online_next_candidate then
-                online_next_candidate = {
-                    mode = "download_resume",
-                    book = book,
-                    local_path = nil,
-                    series = series,
-                    is_downloaded = false,
-                    online = true,
-                }
-            end
-        else
-            -- Most recently finished chapter -> look for next chapter in series!
-            local next_b = self:resolveNextBook(book.id, is_online)
-            if next_b then
-                local next_lp = self.cache and self.cache:getLocalPath(next_b.id) or nil
-                if next_lp then
-                    return {
-                        mode = "next_chapter",
-                        book = next_b,
-                        previous_book = book,
-                        local_path = next_lp,
-                        series = series or (next_b.seriesId and self.cache and self.cache:getSeries(next_b.seriesId)) or nil,
-                        is_downloaded = true,
-                        online = false,
-                    }
-                elseif is_online and not online_next_candidate then
-                    online_next_candidate = {
-                        mode = "download_next",
-                        book = next_b,
-                        previous_book = book,
-                        local_path = nil,
-                        series = series or (next_b.seriesId and self.cache and self.cache:getSeries(next_b.seriesId)) or nil,
-                        is_downloaded = false,
-                        online = true,
-                    }
+function ReaderBridge:_candidate(mode_local, mode_remote, book, previous_book)
+    local lp = self.cache and self.cache:getLocalPath(book.id) or nil
+    local series = (self.cache and book.seriesId and book.seriesId ~= "") and self.cache:getSeries(book.seriesId) or nil
+    return {
+        mode = lp and mode_local or mode_remote,
+        book = book,
+        previous_book = previous_book,
+        local_path = lp,
+        series = series,
+        is_downloaded = lp ~= nil,
+        online = lp == nil,
+    }
+end
+
+-- Smart Continue Reading resolver (works 100% offline AND online).
+-- Walks the reading history, most recent first, one candidate per series:
+--   1. In-progress chapter -> "resume" (downloaded) or "download_resume" (needs the server)
+--   2. Finished chapter    -> its next unread chapter: "next_chapter" / "download_next"
+--   3. Server suggestions (In Progress, On Deck), then the first unread downloaded chapter
+-- opts.cache_only: never touch the network. The hub uses it to paint at once and refreshes afterwards.
+function ReaderBridge:resolveContinueReading(is_online, opts)
+    opts = opts or {}
+    local use_network = is_online == true and not opts.cache_only
+    local recent = self.cache and self.cache:getRecentReadBooks() or {}
+    local seen_series = {}
+    local lookups = 0
+
+    for __, book in ipairs(recent) do
+        local series_key = (book.seriesId and book.seriesId ~= "") and book.seriesId or book.id
+        if not seen_series[series_key] then
+            seen_series[series_key] = true
+            local cand
+            if not book.completed then
+                cand = self:_candidate("resume", "download_resume", book)
+            else
+                local ask_server = use_network and lookups < MAX_NEXT_LOOKUPS
+                if ask_server then lookups = lookups + 1 end
+                local next_b = self:_nextUnread(book.id, ask_server)
+                if next_b then
+                    cand = self:_candidate("next_chapter", "download_next", next_b, book)
                 end
             end
-        end
-    end
-
-    if online_next_candidate then
-        return online_next_candidate
-    end
-
-    -- Online server lookup if nothing local was active
-    if is_online and self.client then
-        local ok_ip, ip_page = pcall(self.client.getBooksInProgress, self.client)
-        if ok_ip and type(ip_page) == "table" and type(ip_page.items) == "table" and #ip_page.items > 0 then
-            local b = ip_page.items[1]
-            if self.cache then
-                self.cache:recordBook(b)
-                self.cache:flush()
+            if cand and (cand.is_downloaded or is_online) then
+                return cand
             end
-            local lp = self.cache and self.cache:getLocalPath(b.id) or nil
-            return {
-                mode = lp and "resume" or "download_resume",
-                book = b,
-                local_path = lp,
-                series = self.cache and b.seriesId and self.cache:getSeries(b.seriesId) or nil,
-                is_downloaded = lp ~= nil,
-                online = true,
-            }
-        end
-
-        local ok_od, od_page = pcall(self.client.getOnDeck, self.client)
-        if ok_od and type(od_page) == "table" and type(od_page.items) == "table" and #od_page.items > 0 then
-            local b = od_page.items[1]
-            if self.cache then
-                self.cache:recordBook(b)
-                self.cache:flush()
-            end
-            local lp = self.cache and self.cache:getLocalPath(b.id) or nil
-            return {
-                mode = lp and "next_chapter" or "download_next",
-                book = b,
-                local_path = lp,
-                series = self.cache and b.seriesId and self.cache:getSeries(b.seriesId) or nil,
-                is_downloaded = lp ~= nil,
-                online = true,
-            }
         end
     end
 
-    -- Offline fallback: first unread (or first available) downloaded chapter
+    if is_online then
+        if use_network and not opts.skip_suggestions then self:refreshSuggestions() end
+        local in_progress = self.cache and self.cache:getFeedBooks("in_progress") or {}
+        if in_progress[1] and not in_progress[1].completed then
+            return self:_candidate("resume", "download_resume", in_progress[1])
+        end
+        local on_deck = self.cache and self.cache:getFeedBooks("on_deck") or {}
+        if on_deck[1] and not on_deck[1].completed then
+            return self:_candidate("next_chapter", "download_next", on_deck[1])
+        end
+    end
+
+    -- Offline fallback: first unread downloaded chapter
     if self.cache then
-        local dl_series = self.cache:getDownloadedSeries()
-        for __, s in ipairs(dl_series) do
+        for __, s in ipairs(self.cache:getDownloadedSeries()) do
             for __, b in ipairs(s.downloadedBooks or {}) do
                 if not b.completed then
-                    local lp = self.cache:getLocalPath(b.id)
-                    if lp then
-                        return {
-                            mode = "start_downloaded",
-                            book = b,
-                            local_path = lp,
-                            series = s,
-                            is_downloaded = true,
-                            online = false,
-                        }
-                    end
+                    local cand = self:_candidate("start_downloaded", "start_downloaded", b)
+                    cand.series = s
+                    return cand
                 end
             end
         end
@@ -314,45 +281,87 @@ function ReaderBridge:resolveContinueReading(is_online)
     return nil
 end
 
--- Format human-readable Hero title/badge for Continue Reading candidate.
+-- Ask the server for its In Progress / On Deck lists and remember them. Returns true when both answered.
+function ReaderBridge:refreshSuggestions(client)
+    client = client or self.client
+    if not client or not self.cache then return false end
+    local ok_ip, in_progress = pcall(client.getBooksInProgress, client, 10)
+    if not ok_ip or type(in_progress) ~= "table" or type(in_progress.items) ~= "table" then
+        return false
+    end
+    self.cache:recordFeed("in_progress", in_progress.items)
+    local ok_od, on_deck = pcall(client.getOnDeck, client, 10)
+    local got_deck = ok_od and type(on_deck) == "table" and type(on_deck.items) == "table"
+    if got_deck then
+        self.cache:recordFeed("on_deck", on_deck.items)
+    end
+    self.cache:flush()
+    return got_deck
+end
+
+-- Background refresh of everything the "Continue reading" card depends on. The next cache_only
+-- resolve will see the result. Returns true when the server answered.
+function ReaderBridge:refreshContinueReading(client)
+    local own_client = self.client
+    self.client = client or own_client
+    local ok, reached = pcall(function()
+        local answered = self:refreshSuggestions()
+        if answered then
+            self:resolveContinueReading(true, { skip_suggestions = true })
+        end
+        return answered
+    end)
+    self.client = own_client
+    return ok and reached == true
+end
+
+-- Texts for the "Continue reading" card.
 function ReaderBridge.formatContinueReadingHero(cand)
     if type(cand) ~= "table" or type(cand.book) ~= "table" then return nil end
     local b = cand.book
     local s_title = (cand.series and cand.series.title and cand.series.title ~= "" and cand.series.title)
-        or (b.seriesTitle ~= "" and b.seriesTitle)
-        or "Manga"
+        or (b.seriesTitle and b.seriesTitle ~= "" and b.seriesTitle)
+        or _("Manga")
     local ch = (b.number and b.number ~= "") and ("#" .. tostring(b.number)) or (b.title or "")
-    local label_prefix
-    if cand.mode == "resume" then
-        label_prefix = _("Continue Reading")
-    elseif cand.mode == "next_chapter" then
-        label_prefix = _("Up Next")
-    elseif cand.mode == "download_next" then
-        label_prefix = _("Download & Next")
-    elseif cand.mode == "download_resume" then
-        label_prefix = _("Download & Resume")
+
+    local heading
+    if cand.mode == "resume" or cand.mode == "download_resume" then
+        heading = _("Continue Reading")
+    elseif cand.mode == "next_chapter" or cand.mode == "download_next" then
+        heading = _("Up Next")
     else
-        label_prefix = _("Start Reading")
+        heading = _("Start Reading")
     end
 
+    local page, pages = tonumber(b.page) or 0, tonumber(b.pagesCount) or 0
+    local progress
     local badge
-    if cand.mode == "resume" and b.page and b.page > 0 then
-        if b.pagesCount and b.pagesCount > 0 then
-            badge = string.format("p.%d/%d", b.page, b.pagesCount)
+    if page > 0 and not b.completed then
+        if pages > 0 then
+            badge = L10n.f("Page %1 of %2", page, pages)
+            progress = math.min(1, page / pages)
         else
-            badge = string.format("p.%d", b.page)
+            badge = L10n.f("Page %1", page)
         end
     elseif cand.is_downloaded then
-        badge = _("Offline Ready")
+        badge = _("Downloaded")
     else
-        badge = _("Online")
+        badge = _("Read online")
+    end
+
+    local chapter_line = Messages.chapterLabel(b)
+    if b.number and b.number ~= "" and b.title and b.title ~= "" and b.title ~= tostring(b.number) then
+        chapter_line = chapter_line .. " · " .. b.title
     end
 
     return {
-        title = string.format("%s: %s %s", label_prefix, s_title, ch),
+        title = string.format("%s: %s %s", heading, s_title, ch),
+        heading = heading,
         badge = badge,
+        progress = progress,
         series_title = s_title,
         chapter_label = ch,
+        chapter_line = chapter_line,
     }
 end
 

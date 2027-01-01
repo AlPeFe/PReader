@@ -5,6 +5,7 @@ local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local KaleidoManga = require("ui/kaleido_manga")
 local SpinWidget = require("ui/widget/spinwidget")
 local UIManager = require("ui/uimanager")
 local logger = require("logger")
@@ -521,35 +522,36 @@ function ReaderZooming:onExitFlippingMode(zoom_mode)
     self.ui:handleEvent(Event:new("SetZoomMode", zoom_mode))
 end
 
+--- Page dimensions at zoom 1 that the current zoom mode works on: the (smart) cropped area if any, else the full page.
+-- Shared with ReaderPaging, so that zoom, page turns and the spread indicator always agree on what is a spread.
+-- @treturn Geom page_size
+-- @treturn Geom|nil bbox same as page_size when cropped, nil when working on the full page
+function ReaderZooming:getEffectivePageDimensions(pageno)
+    local document = self.ui.document
+    local page_size = document:getNativePageDimensions(pageno)
+    local smart_crop_active = G_reader_settings and G_reader_settings:isTrue("preader_smart_margin_crop")
+        and document.getSmartCropBBox
+        and (self.zoom_mode == "page" or self.zoom_mode == "content")
+        and not (document.configurable and document.configurable.text_wrap == 1)
+    if smart_crop_active or not (self.zoom_mode and self.zoom_mode:match("^page") or document.configurable.trim_page == 3) then
+        local ubbox_dimen = document:getUsedBBoxDimensions(pageno, 1)
+        -- if bbox is larger than the native page dimension render the full page
+        -- See discussion in koreader/koreader#970.
+        if ubbox_dimen.w <= page_size.w and ubbox_dimen.h <= page_size.h then
+            return ubbox_dimen, ubbox_dimen
+        end
+    end
+    return page_size, nil
+end
+
 function ReaderZooming:getZoom(pageno, no_side_effects)
     -- Avoid mutating self.view.use_bbox when called for prefetching/hinting a non-current page
     local suppress_side_effects = no_side_effects or (pageno ~= nil and self.current_page ~= nil and pageno ~= self.current_page)
     -- check if we're in bbox mode and work on bbox if that's the case
     local zoom
-    local page_size = self.ui.document:getNativePageDimensions(pageno)
-    local smart_crop_active = G_reader_settings and G_reader_settings:isTrue("preader_smart_margin_crop")
-        and self.ui.document.getSmartCropBBox
-        and (self.zoom_mode == "page" or self.zoom_mode == "content")
-        and not (self.ui.document.configurable and self.ui.document.configurable.text_wrap == 1)
-    if smart_crop_active or not (self.zoom_mode and self.zoom_mode:match("^page") or self.ui.document.configurable.trim_page == 3) then
-        local ubbox_dimen = self.ui.document:getUsedBBoxDimensions(pageno, 1)
-        -- if bbox is larger than the native page dimension render the full page
-        -- See discussion in koreader/koreader#970.
-        if ubbox_dimen.w <= page_size.w and ubbox_dimen.h <= page_size.h then
-            page_size = ubbox_dimen
-            if not suppress_side_effects then
-                self.view:onBBoxUpdate(ubbox_dimen)
-            end
-        else
-            if not suppress_side_effects then
-                self.view:onBBoxUpdate(nil)
-            end
-        end
-    else
-        -- otherwise, operate on full page
-        if not suppress_side_effects then
-            self.view:onBBoxUpdate(nil)
-        end
+    local page_size, bbox = self:getEffectivePageDimensions(pageno)
+    if not suppress_side_effects then
+        self.view:onBBoxUpdate(bbox)
     end
     -- calculate zoom value:
     local zoom_w = self.dimen.w
@@ -557,6 +559,7 @@ function ReaderZooming:getZoom(pageno, no_side_effects)
     if self.ui.view.footer_visible and not self.ui.view.footer.settings.reclaim_height then
         zoom_h = zoom_h - self.ui.view.footer:getHeight()
     end
+    local view_w, view_h = zoom_w, zoom_h
     if self.rotation % 180 == 0 then
         -- No rotation or rotated by 180 degrees
         zoom_w = zoom_w / page_size.w
@@ -567,10 +570,11 @@ function ReaderZooming:getZoom(pageno, no_side_effects)
         zoom_h = zoom_h / page_size.w
     end
     if self.zoom_mode == "content" or self.zoom_mode == "page" then
-        -- PReader: Auto double-page spread split scales landscape spreads to full portrait screen height
+        -- PReader: Auto double-page spread split scales landscape spreads to full portrait screen height,
+        -- as long as the two halves still cover the whole width.
         if self.ui.paging and self.ui.paging.shouldSplitSpreadPage and not self.view.page_scroll
                 and self.ui.paging:shouldSplitSpreadPage(pageno, page_size.w, page_size.h, self.dimen.w, self.dimen.h) then
-            zoom = zoom_h
+            zoom = KaleidoManga.getSpreadSplitZoom(page_size.w, page_size.h, view_w, view_h)
         elseif zoom_w < zoom_h then
             zoom = zoom_w
         else

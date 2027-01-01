@@ -8,6 +8,7 @@ local InputContainer = require("ui/widget/container/inputcontainer")
 local KeyValuePage = require("ui/widget/keyvaluepage")
 local PluginLoader = require("pluginloader")
 local SetDefaults = require("apps/filemanager/filemanagersetdefaults")
+local Size = require("ui/size")
 local SpinWidget = require("ui/widget/spinwidget")
 local UIManager = require("ui/uimanager")
 local Screen = Device.screen
@@ -27,7 +28,27 @@ local FileManagerMenu = InputContainer:extend{
 }
 
 function FileManagerMenu:init()
-    self.menu_items = self:getDefaultMenuButtons()
+    self.menu_items = {
+        ["KOMenu:menu_buttons"] = {
+            -- top menu
+        },
+        -- items in top menu
+        filemanager_settings = {
+            icon = "appbar.filebrowser",
+        },
+        setting = {
+            icon = "appbar.settings",
+        },
+        tools = {
+            icon = "appbar.tools",
+        },
+        search = {
+            icon = "appbar.search",
+        },
+        main = {
+            icon = "appbar.menu",
+        },
+    }
 
     self.registered_widgets = {}
 
@@ -36,43 +57,17 @@ function FileManagerMenu:init()
     self.activation_menu = G_reader_settings:readSetting("activate_menu") or "swipe_tap"
 end
 
-function FileManagerMenu:getDefaultMenuButtons()
-    return {
-        ["KOMenu:menu_buttons"] = {
-            -- top menu
-        },
-        -- items in top menu
-        filemanager_settings = { icon = "appbar.filebrowser" },
-        setting = { icon = "appbar.settings" },
-        tools = { icon = "appbar.tools" },
-        search = { icon = "appbar.search" },
-        reader = {
-            icon = "book.opened",
-            remember = false,
-            callback = function()
-                self:onCloseFileManagerMenu()
-                self.ui:onOpenLastDoc()
-            end,
-        },
-        main = { icon = "appbar.menu" },
-    }
-end
-
 function FileManagerMenu:registerKeyEvents()
     if Device:hasKeys() then
         self.key_events.KeyPressShowMenu = { { "Menu" } }
         if Device:hasFewKeys() then
             self.key_events.KeyPressShowMenu = { { { "Menu", "Right" } } }
         end
+        -- OpenLastDoc = { { "ScreenKB", "Back" } } handled by hotkeys
     end
 end
 
-function FileManagerMenu:onPhysicalKeyboardConnected()
-    self.key_events = {}
-    self:registerKeyEvents()
-    self:onRebuildMenu()
-end
-FileManagerMenu.onPhysicalKeyboardDisconnected = FileManagerMenu.onPhysicalKeyboardConnected
+FileManagerMenu.onPhysicalKeyboardConnected = FileManagerMenu.registerKeyEvents
 
 -- NOTE: FileManager emits a SetDimensions on init, it's our only caller
 function FileManagerMenu:initGesListener()
@@ -130,10 +125,28 @@ function FileManagerMenu:initGesListener()
     })
 end
 
-function FileManagerMenu:setUpdateItemTable()
-    for k, v in pairs(self:getDefaultMenuButtons()) do
-        self.menu_items[k] = v
+function FileManagerMenu:onOpenLastDoc()
+    local last_file = G_reader_settings:readSetting("lastfile")
+    if not last_file or lfs.attributes(last_file, "mode") ~= "file" then
+        local InfoMessage = require("ui/widget/infomessage")
+        UIManager:show(InfoMessage:new{
+            text = _("Cannot open last document"),
+        })
+        return
     end
+
+    -- Only close menu if we were called from the menu
+    if self.menu_container then
+        -- Mimic's FileManager's onShowingReader refresh optimizations
+        self.ui.tearing_down = true
+        self.ui.dithered = nil
+        self:onCloseFileManagerMenu()
+    end
+
+    self.ui:openFile(last_file)
+end
+
+function FileManagerMenu:setUpdateItemTable()
     local FileChooser = self.ui.file_chooser
 
     -- setting tab
@@ -172,7 +185,7 @@ function FileManagerMenu:setUpdateItemTable()
                         callback = function(touchmenu_instance)
                             local default_value = FileChooser.items_per_page_default
                             local current_value = G_reader_settings:readSetting("items_per_page") or default_value
-                            UIManager:show(SpinWidget:new{
+                            local widget = SpinWidget:new{
                                 title_text =  _("Items per page"),
                                 value = current_value,
                                 value_min = 6,
@@ -184,7 +197,8 @@ function FileManagerMenu:setUpdateItemTable()
                                     FileChooser:refreshPath()
                                     touchmenu_instance:updateItems()
                                 end,
-                            })
+                            }
+                            UIManager:show(widget)
                         end,
                     },
                     {
@@ -197,7 +211,7 @@ function FileManagerMenu:setUpdateItemTable()
                             local default_value = FileChooser.getItemFontSize(G_reader_settings:readSetting("items_per_page")
                                 or FileChooser.items_per_page_default)
                             local current_value = FileChooser.font_size or default_value
-                            UIManager:show(SpinWidget:new{
+                            local widget = SpinWidget:new{
                                 title_text =  _("Item font size"),
                                 value = current_value,
                                 value_min = 10,
@@ -216,7 +230,8 @@ function FileManagerMenu:setUpdateItemTable()
                                     FileChooser:refreshPath()
                                     touchmenu_instance:updateItems()
                                 end,
-                            })
+                            }
+                            UIManager:show(widget)
                         end,
                     },
                     {
@@ -274,7 +289,7 @@ function FileManagerMenu:setUpdateItemTable()
                         end,
                     },
                     {
-                        text = _("Freeze last read date of finished and abandoned books"),
+                        text = _("Freeze last read date of finished books"),
                         checked_func = function()
                             return G_reader_settings:isTrue("history_freeze_finished_books")
                         end,
@@ -306,7 +321,7 @@ function FileManagerMenu:setUpdateItemTable()
                         separator = true,
                     },
                     {
-                        text = _("Show filename in Open previous menu items"),
+                        text = _("Show filename in Open last/previous menu items"),
                         checked_func = function()
                             return G_reader_settings:isTrue("open_last_menu_show_filename")
                         end,
@@ -401,8 +416,7 @@ To:
             {
                 text_func = function()
                     local nb_items_landscape, nb_items_portrait = KeyValuePage.getCurrentItemsPerPage()
-                    return T(_("Info lists items per page: %1"),
-                        Screen:getHeight() > Screen:getWidth() and nb_items_portrait or nb_items_landscape)
+                    return T(_("Info lists items per page: %1 / %2"), nb_items_portrait, nb_items_landscape)
                 end,
                 help_text = _([[This sets the number of items per page in:
 - Book information
@@ -414,7 +428,7 @@ To:
                     local nb_items_landscape_default, nb_items_portrait_default = KeyValuePage.getDefaultItemsPerPage()
                     local nb_items_landscape, nb_items_portrait =
                         KeyValuePage.getCurrentItemsPerPage(nb_items_landscape_default, nb_items_portrait_default)
-                    UIManager:show(DoubleSpinWidget:new{
+                    local widget = DoubleSpinWidget:new{
                         title_text =  _("Info lists items per page"),
                         width_factor = 0.6,
                         left_text = _("Portrait"),
@@ -443,7 +457,8 @@ To:
                             end
                             touchmenu_instance:updateItems()
                         end,
-                    })
+                    }
+                    UIManager:show(widget)
                 end,
             },
         },
@@ -458,20 +473,6 @@ To:
         end,
         callback = function()
             G_reader_settings:flipNilOrFalse("reverse_collate")
-            FileChooser:refreshPath()
-        end,
-    }
-    self.menu_items.sort_ignore_articles = {
-        text = _("Ignore leading articles"),
-        enabled_func = function()
-            return FileChooser:getCollate().compares_names ~= false
-        end,
-        checked_func = function()
-            return FileChooser:getCollate().compares_names ~= false and G_reader_settings:isTrue("sort_ignore_articles")
-        end,
-        callback = function()
-            G_reader_settings:flipNilOrFalse("sort_ignore_articles")
-            BookList.updateSortTextFunc()
             FileChooser:refreshPath()
         end,
     }
@@ -819,29 +820,36 @@ To:
         })
     end
 
+    self.menu_items.cloud_storage = {
+        text = _("Cloud storage"),
+        callback = function()
+            self:onShowCloudStorage()
+        end,
+    }
+
     -- main menu tab
     self.menu_items.open_last_document = {
         text_func = function()
             if not G_reader_settings:isTrue("open_last_menu_show_filename") or G_reader_settings:hasNot("lastfile") then
-                return _("Open previous document")
+                return _("Open last document")
             end
             local last_file = G_reader_settings:readSetting("lastfile")
             local path, file_name = util.splitFilePathName(last_file) -- luacheck: no unused
-            return T(_("Previous: %1"), BD.filename(file_name))
+            return T(_("Last: %1"), BD.filename(file_name))
         end,
         enabled_func = function()
             return G_reader_settings:has("lastfile")
         end,
         callback = function()
-            self.ui:onOpenLastDoc()
+            self:onOpenLastDoc()
         end,
         hold_callback = function()
             local last_file = G_reader_settings:readSetting("lastfile")
             UIManager:show(ConfirmBox:new{
-                text = T(_("Would you like to open the previous document: %1?"), BD.filepath(last_file)),
+                text = T(_("Would you like to open the last document: %1?"), BD.filepath(last_file)),
                 ok_text = _("OK"),
                 ok_callback = function()
-                    self.ui:onOpenLastDoc()
+                    self:onOpenLastDoc()
                 end,
             })
         end
@@ -891,7 +899,7 @@ dbg:guard(FileManagerMenu, 'setUpdateItemTable',
 
 function FileManagerMenu:getShowFilterMenuTable()
     local FileChooser = require("ui/widget/filechooser")
-    local statuses = BookList.getBookStatuses(true)
+    local statuses = { "new", "reading", "abandoned", "complete" }
     local sub_item_table = {
         {
             text = BookList.getBookStatusString("all"):lower(),
@@ -981,7 +989,8 @@ function FileManagerMenu:getStartWithMenuTable()
         { _("history"), "history" },
         { _("favorites"), "favorites" },
         { _("folder shortcuts"), "folder_shortcuts" },
-        { _("most recent document"), "last" },
+        { _("Biblioteca Visual"), "library" },
+        { _("last file"), "last" },
     }
     local sub_item_table = {}
     for i, v in ipairs(start_withs) do
@@ -998,17 +1007,12 @@ function FileManagerMenu:getStartWithMenuTable()
     end
     return {
         text_func = function()
-            local idx = 1 -- "filemanager" by default
-            local start_with = G_reader_settings:readSetting("start_with")
-            if start_with then
-                for i, v in ipairs(start_withs) do
-                    if v[2] == start_with then
-                        idx = i
-                        break
-                    end
+            local start_with = G_reader_settings:readSetting("start_with") or "filemanager"
+            for i, v in ipairs(start_withs) do
+                if v[2] == start_with then
+                    return T(_("Start with: %1"), v[1])
                 end
             end
-            return T(_("Start with: %1"), start_withs[idx][1])
         end,
         sub_item_table = sub_item_table,
     }
@@ -1032,17 +1036,29 @@ function FileManagerMenu:onShowMenu(tab_index, do_not_show)
         dimen = Screen:getSize(),
     }
 
-    local TouchMenu = require("ui/widget/touchmenu")
-    local main_menu = TouchMenu:new{
-        width = Screen:getWidth(),
-        last_index = tab_index or G_reader_settings:readSetting("filemanagermenu_tab_index") or 1,
-        tab_item_table = self.tab_item_table,
-        show_parent = menu_container,
-        not_shown = do_not_show,
-        close_callback = function()
-            self:onCloseFileManagerMenu()
-        end,
-    }
+    local main_menu
+    if Device:isTouchDevice() or Device:hasDPad() then
+        local TouchMenu = require("ui/widget/touchmenu")
+        main_menu = TouchMenu:new{
+            width = Screen:getWidth(),
+            last_index = tab_index or G_reader_settings:readSetting("filemanagermenu_tab_index") or 1,
+            tab_item_table = self.tab_item_table,
+            show_parent = menu_container,
+            not_shown = do_not_show,
+        }
+    else
+        local Menu = require("ui/widget/menu")
+        main_menu = Menu:new{
+            title = _("File manager menu"),
+            item_table = Menu.itemTableFromTouchMenu(self.tab_item_table),
+            width = Screen:getWidth() - (Size.margin.fullscreen_popout * 2),
+            show_parent = menu_container,
+        }
+    end
+
+    main_menu.close_callback = function()
+        self:onCloseFileManagerMenu()
+    end
 
     menu_container[1] = main_menu
     -- maintain a reference to menu_container
@@ -1060,60 +1076,6 @@ function FileManagerMenu:onCloseFileManagerMenu()
     UIManager:close(self.menu_container)
     self.menu_container = nil
     return true
-end
-
-function FileManagerMenu:teardownMenu()
-    if self.menu_container then
-        self:onCloseFileManagerMenu()
-    end
-    self.tab_item_table = nil
-end
-
-function FileManagerMenu:onRebuildMenu()
-    local was_open = self.menu_container ~= nil
-    local state, old_dimen
-    if was_open and self.menu_container[1] then
-        local menu = self.menu_container[1]
-        state = menu:getState()
-        old_dimen = menu.dimen:copy()
-    end
-    -- Whatever was opened on top of the menu (e.g., an InputDialog) has to stay on top.
-    local above = was_open and UIManager:getWidgetAbove(self.menu_container)
-    -- Only resume what we suspended ourselves (suspensions aren't reentrant).
-    local own_suspend = was_open and not UIManager:getSuspendRepaints()
-    if own_suspend then
-        UIManager:setSuspendRepaints(true)
-    end
-    self:teardownMenu()
-
-    if was_open then
-        UIManager:nextTick(function()
-            self:onShowMenu(nil, true)
-            local new_menu = self.menu_container and self.menu_container[1]
-            if state and new_menu and new_menu.restoreState then
-                new_menu:restoreState(state.path_stack, state.page)
-            end
-            -- updateItems' setDirty was a NOP, so is_fresh was never cleared.
-            new_menu.is_fresh = false
-            UIManager:showBelow(self.menu_container, above)
-            if own_suspend then
-                UIManager:setSuspendRepaints(false)
-            end
-            -- Dirty flags were dropped while suspended. If the new menu is at least as tall as the old one,
-            -- nothing underneath is exposed, so flagging it is enough (anything above it gets repainted too);
-            -- otherwise repaint the whole stack. Same logic as TouchMenu:updateItems' keep_bg.
-            local keep_bg = old_dimen and new_menu and new_menu.dimen.h >= old_dimen.h
-            -- Refresh the union of the old and new menu regions in a single pass. The function form
-            -- is evaluated after painting, when the new dimen is fully known.
-            UIManager:setDirty(keep_bg and self.menu_container or "all", function()
-                local region = new_menu and new_menu.dimen
-                if old_dimen then
-                    region = region and old_dimen:combine(region) or old_dimen
-                end
-                return "ui", region
-            end)
-        end)
-    end
 end
 
 function FileManagerMenu:_getTabIndexFromLocation(ges)
@@ -1170,12 +1132,13 @@ function FileManagerMenu:onMenuSearch()
 end
 
 function FileManagerMenu:registerToMainMenu(widget)
-    for _, w in ipairs(self.registered_widgets) do
-        if w == widget then
-            return
-        end
-    end
     table.insert(self.registered_widgets, widget)
+end
+
+function FileManagerMenu:onShowCloudStorage()
+    local CloudStorage = require("apps/cloudstorage/cloudstorage")
+    UIManager:show(CloudStorage:new{ ui = self.ui })
+    return true
 end
 
 return FileManagerMenu

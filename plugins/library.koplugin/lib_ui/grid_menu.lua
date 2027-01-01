@@ -1,589 +1,602 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
--- PReader Visual Cover Library — Unified 3x3 Color Cover Grid & List Menu
+-- PReader Visual Cover Library — Unified Color Cover Grid & List Menu
 -- Tuned for Kobo Clara Colour (1072x1448 Kaleido 3, 512MB RAM):
---   - Cached font metrics (zero per-tile TextBoxWidget layout thrashing)
---   - Format badge (MANGA / EPUB / PDF), count/unread badge (12/24, 3 nuevos), bottom progress bar
---   - Seamless Grid / List switching + top banner slot (Filter Tabs or Continue Reading hero button)
+--   - Covers fill their box and are cropped to it, never letterboxed, and never at the top (the title)
+--   - Pages paint at once with title placeholders; missing covers are then extracted one per tick,
+--     and that job is cancelled when the page changes or the menu closes
+--   - Top banner slot (filter tabs, or the Continue Reading button) and a search button in the title bar
 
 local Blitbuffer = require("ffi/blitbuffer")
+local Button = require("ui/widget/button")
 local CenterContainer = require("ui/widget/container/centercontainer")
 local Device = require("device")
 local Font = require("ui/font")
-local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
 local HorizontalGroup = require("ui/widget/horizontalgroup")
 local HorizontalSpan = require("ui/widget/horizontalspan")
+local IconButton = require("ui/widget/iconbutton")
 local ImageWidget = require("ui/widget/imagewidget")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local LeftContainer = require("ui/widget/container/leftcontainer")
 local LineWidget = require("ui/widget/linewidget")
 local Menu = require("ui/widget/menu")
+local ProgressWidget = require("ui/widget/progresswidget")
 local TextBoxWidget = require("ui/widget/textboxwidget")
 local TextWidget = require("ui/widget/textwidget")
+local TitleBar = require("ui/widget/titlebar")
+local TopContainer = require("ui/widget/container/topcontainer")
 local UIManager = require("ui/uimanager")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
+local WidgetContainer = require("ui/widget/container/widgetcontainer")
 
+local Components = require("lib_ui/components")
 local L10n = require("lib_common/l10n")
-local _ = L10n.t
+local ComicInfo = require("lib_domain/comicinfo")
 
+local _ = L10n.t
 local Screen = Device.screen
 
-local GRID_LAYOUT = {
-    padding = Screen:scaleBySize(6),
-    cover_text_gap = Screen:scaleBySize(5),
-    text_height = Screen:scaleBySize(44),
-    badge_margin = Screen:scaleBySize(4),
+-- Cover boxes stay close to a book page (2:3), however short a filter or a header leaves the rows
+local MIN_COVER_RATIO, MAX_COVER_RATIO = 0.62, 0.68
+local GRID_TITLE_SIZE = 16
+-- Delays (s): first cover after a page is painted, between covers, and while something covers the menu
+local COVER_FIRST_DELAY, COVER_NEXT_DELAY, COVER_PAUSED_DELAY = 0.15, 0.05, 0.6
+
+local GRID = {
+    padding = Screen:scaleBySize(7),
+    cover_text_gap = Screen:scaleBySize(4),
+    title_lines = 2,
+    badge_margin = Screen:scaleBySize(5),
 }
 
-local LIST_LAYOUT = {
-    padding_v = Screen:scaleBySize(5),
+local LIST = {
+    padding_v = Screen:scaleBySize(6),
     padding_h = Screen:scaleBySize(14),
-    cover_text_gap = Screen:scaleBySize(12),
+    cover_text_gap = Screen:scaleBySize(14),
     delimiter_h = math.max(1, Screen:scaleBySize(1)),
 }
 
--- Cached font metric table: avoids creating multiple TextBoxWidgets per tile on page turns.
-local FONT_METRICS_CACHE = {}
-
-local function pickTitleFace(text, box_width, max_height)
-    local len = type(text) == "string" and #text or 0
-    local bucket = math.floor(len / 8)
-    local cache_key = string.format("%d:%d:%d", math.floor(box_width), math.floor(max_height), bucket)
-    local cached_size = FONT_METRICS_CACHE[cache_key]
-    if cached_size then
-        return Font:getFace("smallinfofont", cached_size)
-    end
-
-    local chosen = 12
-    for __, size in ipairs({ 16, 15, 14, 13, 12 }) do
-        local scaled_px = Screen:scaleBySize(size)
-        local chars_per_line = math.max(6, math.floor(box_width / (scaled_px * 0.56)))
-        local est_lines = math.max(1, math.ceil(math.max(1, len) / chars_per_line))
-        local est_height = est_lines * (scaled_px * 1.28)
-        if est_height <= max_height then
-            chosen = size
-            break
-        end
-    end
-
-    FONT_METRICS_CACHE[cache_key] = chosen
-    return Font:getFace("smallinfofont", chosen)
-end
-
-local function createBadge(text, opts)
-    opts = opts or {}
-    local font_size = opts.font_size or 10
-    local str = tostring(text)
-    local badge_w = math.max(
-        Screen:scaleBySize(24),
-        math.floor(Screen:scaleBySize(10) + #str * Screen:scaleBySize(6.2))
-    )
-    local badge_h = Screen:scaleBySize(18)
-    local bg = opts.bg or Blitbuffer.COLOR_WHITE
-    local fg = opts.fg or Blitbuffer.COLOR_BLACK
-
-    local badge = FrameContainer:new{
-        bordersize = math.max(1, Screen:scaleBySize(1)),
-        padding = 0,
-        background = bg,
-        dimen = Geom:new{ w = badge_w, h = badge_h },
-        CenterContainer:new{
-            dimen = Geom:new{ w = badge_w, h = badge_h },
-            TextWidget:new{
-                text = str,
-                face = Font:getFace("smallinfofont", font_size),
-                fgcolor = fg,
-                bold = opts.bold == true,
-            },
-        },
-    }
-    return badge, badge_w, badge_h
-end
-
-local function buildCoverPlaceholder(cover_w, cover_h, format_badge)
-    return FrameContainer:new{
-        bordersize = 0,
-        padding = 0,
-        background = Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_GRAY_E,
-        dimen = Geom:new{ w = cover_w, h = cover_h },
-        CenterContainer:new{
-            dimen = Geom:new{ w = cover_w, h = cover_h },
-            TextWidget:new{
-                text = tostring(format_badge or "BOOK"),
-                face = Font:getFace("smallinfofont", math.max(14, math.min(22, math.floor(cover_w / 6)))),
-                bold = true,
-                fgcolor = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
-            },
-        },
-    }
+local function gridTitleHeight()
+    return math.ceil(Screen:scaleBySize(GRID_TITLE_SIZE) * 1.32) * GRID.title_lines
 end
 
 --------------------------------------------------------------------------------
--- Grid Tile Widget
+-- Cover loading
 --------------------------------------------------------------------------------
-local LibraryGridItem = InputContainer:extend{
+-- Scale factor that fills w x h, cropping what sticks out.
+local function fillScale(path, w, h)
+    local fh = io.open(path, "rb")
+    if not fh then return nil end
+    local img_w, img_h = ComicInfo.imageDimensions(fh:read(65536) or "")
+    fh:close()
+    if not img_w or img_w <= 0 or img_h <= 0 then return nil end
+    -- One spare pixel, so rounding never leaves a white line
+    return math.max((w + 1) / img_w, (h + 1) / img_h)
+end
+
+-- Returns a rendered ImageWidget, or nil when the file is missing or damaged.
+local function loadCover(path, w, h)
+    local scale = fillScale(path, w, h)
+    if not scale then return nil end
+    local ok, img = pcall(function()
+        local widget = ImageWidget:new{
+            file = path,
+            -- Covers must not go through ImageWidget's 8 MB cache: they evict every icon, and one
+            -- that does not fit takes the application down
+            file_do_cache = false,
+            width = w,
+            height = h,
+            scale_factor = scale,
+            center_y_ratio = 0, -- too tall: cut the bottom, the title is at the top
+        }
+        widget:getSize() -- decodes now, so a bad image fails here and not while painting
+        return widget
+    end)
+    return ok and img or nil
+end
+
+--------------------------------------------------------------------------------
+-- Cover box: image or title placeholder, border, progress bar and badges
+--------------------------------------------------------------------------------
+local CoverBox = WidgetContainer:extend{
+    entry = nil,
+    width = nil,
+    height = nil,
+    compact = false, -- list rows: no badges, no bar
+}
+
+function CoverBox:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
+    self.border = math.max(1, Screen:scaleBySize(1))
+    if not self.compact then
+        local entry = self.entry
+        self.format_badge = entry.format_badge and Components.badge(entry.format_badge)
+        self.count_badge = entry.count_badge and Components.badge(entry.count_badge)
+        self.status_badge = entry.status_badge and Components.badge(entry.status_badge, true)
+    end
+    self:_buildContent()
+end
+
+function CoverBox:_buildContent()
+    local entry = self.entry
+    local w, h = self.width - 2 * self.border, self.height - 2 * self.border
+    if entry.cover_path then
+        self[1] = loadCover(entry.cover_path, w, h)
+        self.has_image = self[1] ~= nil
+        if self[1] then return end
+        entry.cover_path = nil
+    end
+    self.has_image = false
+    local text_w = math.floor(w * 0.84)
+    self[1] = CenterContainer:new{
+        dimen = Geom:new{ w = w, h = h },
+        self.compact and TextWidget:new{
+            text = entry.placeholder or entry.format_badge or "",
+            face = Font:getFace("cfont", 12),
+            bold = true,
+            max_width = text_w,
+        } or TextBoxWidget:new{
+            text = entry.title or entry.text or _("Untitled"),
+            face = Font:getFace("cfont", 18),
+            bold = true,
+            width = text_w,
+            height = math.floor(h * 0.5),
+            height_adjust = true,
+            height_overflow_show_ellipsis = true,
+            alignment = "center",
+        },
+    }
+end
+
+-- Swap the placeholder for the cover once it is available.
+function CoverBox:reload()
+    if self[1] and self[1].free then self[1]:free() end
+    self:_buildContent()
+end
+
+function CoverBox:getSize()
+    return self.dimen
+end
+
+function CoverBox:paintTo(bb, x, y)
+    self.dimen.x, self.dimen.y = x, y
+    local w, h, border = self.width, self.height, self.border
+    bb:paintRect(x, y, w, h, Blitbuffer.COLOR_WHITE)
+    self[1]:paintTo(bb, x + border, y + border)
+    bb:paintBorder(x, y, w, h, border, Blitbuffer.COLOR_BLACK, 0)
+    if self.compact then return end
+
+    local bar_h = 0
+    local ratio = math.min(1, tonumber(self.entry.progress_ratio) or 0)
+    if ratio > 0 and not self.status_badge then
+        bar_h = Screen:scaleBySize(8)
+        local inner_w = w - 2 * border
+        local bar_y = y + h - border - bar_h
+        bb:paintRect(x + border, bar_y, inner_w, bar_h, Blitbuffer.COLOR_WHITE)
+        bb:paintRect(x + border, bar_y, inner_w, border, Blitbuffer.COLOR_BLACK)
+        bb:paintRect(x + border, bar_y, math.max(border, math.floor(inner_w * ratio + 0.5)), bar_h, Blitbuffer.COLOR_BLACK)
+    end
+
+    local m = GRID.badge_margin
+    if self.format_badge then
+        self.format_badge:paintTo(bb, x + m, y + m)
+    end
+    if self.count_badge then
+        self.count_badge:paintTo(bb, x + w - self.count_badge:getSize().w - m, y + m)
+    end
+    if self.status_badge then
+        local size = self.status_badge:getSize()
+        self.status_badge:paintTo(bb, x + w - size.w - m, y + h - size.h - m)
+    end
+end
+
+function CoverBox:free()
+    for __, widget in ipairs({ self[1] or false, self.format_badge or false,
+                               self.count_badge or false, self.status_badge or false }) do
+        if widget and widget.free then widget:free() end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Tappable entries
+--------------------------------------------------------------------------------
+local LibraryItem = InputContainer:extend{
     entry = nil,
     width = nil,
     height = nil,
     menu = nil,
+    cover = nil, -- CoverBox
 }
 
-function LibraryGridItem:init()
-    self.dimen = Geom:new{ w = self.width, h = self.height }
+function LibraryItem:init()
+    self.dimen = Geom:new{ x = 0, y = 0, w = self.width, h = self.height }
     self.ges_events = {
         TapSelect = { GestureRange:new{ ges = "tap", range = self.dimen } },
         HoldSelect = { GestureRange:new{ ges = "hold", range = self.dimen } },
     }
-
-    local entry = self.entry or {}
-    local title_text = entry.title or entry.text or _("Untitled")
-    local text_width = math.max(20, self.width - (GRID_LAYOUT.padding * 2))
-
-    local v_text_space = GRID_LAYOUT.text_height + GRID_LAYOUT.cover_text_gap
-    local v_padding = GRID_LAYOUT.padding * 2
-    local cover_h = math.max(36, self.height - v_text_space - v_padding)
-    local cover_w = math.floor(cover_h * 2 / 3)
-    local max_w = self.width - (GRID_LAYOUT.padding * 2)
-    if cover_w > max_w then
-        cover_w = max_w
-        cover_h = math.floor(cover_w * 3 / 2)
+    local entry = self.entry
+    -- Cheap lookup only: thumbnails already on disk. Extraction is left to the menu's cover job.
+    if entry.peek_cover and not entry.cover_path and not entry.no_cover then
+        local ok, path, pending = pcall(entry.peek_cover)
+        entry.cover_path = ok and path or nil
+        entry.cover_pending = ok and not path and pending or false
     end
+    self:build(entry)
+end
 
-    local cover_path = entry.cover_path
-    if not cover_path and not entry._cover_attempted and type(entry.resolve_cover) == "function" then
-        entry._cover_attempted = true
-        local ok_cov, resolved = pcall(entry.resolve_cover)
-        if ok_cov and type(resolved) == "string" and resolved ~= "" then
-            cover_path = resolved
-            entry.cover_path = resolved
-        end
+function LibraryItem:onTapSelect()
+    self.menu:onMenuSelect(self.entry)
+    return true
+end
+
+function LibraryItem:onHoldSelect()
+    self.menu:onMenuHold(self.entry)
+    return true
+end
+
+local LibraryGridItem = LibraryItem:extend{}
+
+function LibraryGridItem:build(entry)
+    local text_w = self.width - 2 * GRID.padding
+    local title_h = gridTitleHeight()
+    local cover_w = text_w
+    local cover_h = self.height - 2 * GRID.padding - GRID.cover_text_gap - title_h
+    if cover_w > cover_h * MAX_COVER_RATIO then
+        cover_w = math.floor(cover_h * MAX_COVER_RATIO)
+    elseif cover_w < cover_h * MIN_COVER_RATIO then
+        cover_h = math.floor(cover_w / MIN_COVER_RATIO)
     end
+    self.cover = CoverBox:new{ entry = entry, width = cover_w, height = cover_h }
 
-    local cover_widget
-    if cover_path then
-        local ok_img, img = pcall(ImageWidget.new, ImageWidget, {
-            file = cover_path,
-            width = cover_w,
-            height = cover_h,
-            scale_factor = 0,
-            alpha = true,
-        })
-        if ok_img and img then
-            cover_widget = img
-        end
-    end
-    if not cover_widget then
-        cover_widget = buildCoverPlaceholder(cover_w, cover_h, entry.format_badge)
-    end
-
-    local fmt_badge = nil
-    if entry.format_badge and entry.format_badge ~= "" then
-        local is_manga = entry.format_badge == "MANGA"
-        fmt_badge = createBadge(entry.format_badge, {
-            font_size = 9,
-            bold = true,
-            bg = is_manga and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
-            fg = is_manga and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
-        })
-    end
-
-    local count_badge, cnt_w = nil, 0
-    if entry.count_badge and entry.count_badge ~= "" then
-        count_badge, cnt_w = createBadge(entry.count_badge, {
-            font_size = 10,
-            bold = true,
-            bg = Blitbuffer.COLOR_WHITE,
-            fg = Blitbuffer.COLOR_BLACK,
-        })
-    end
-
-    local status_badge, st_w, st_h = nil, 0, 0
-    if entry.status_badge and entry.status_badge ~= "" then
-        status_badge, st_w, st_h = createBadge(entry.status_badge, {
-            font_size = 9,
-            bold = true,
-            bg = entry.status_inverted and Blitbuffer.COLOR_BLACK or Blitbuffer.COLOR_WHITE,
-            fg = entry.status_inverted and Blitbuffer.COLOR_WHITE or Blitbuffer.COLOR_BLACK,
-        })
-    end
-
-    local prog_ratio = tonumber(entry.progress_ratio) or 0
-    local show_bar = prog_ratio > 0
-    local bar_h = show_bar and math.max(5, Screen:scaleBySize(6)) or 0
-
-    local orig_paintTo = cover_widget.paintTo
-    cover_widget.paintTo = function(this, canvas, x, y)
-        orig_paintTo(this, canvas, x, y)
-        local bw = math.max(1, Screen:scaleBySize(1))
-        local bc = Blitbuffer.COLOR_GRAY
-        canvas:paintRect(x, y, cover_w, bw, bc)
-        canvas:paintRect(x, y + cover_h - bw, cover_w, bw, bc)
-        canvas:paintRect(x, y, bw, cover_h, bc)
-        canvas:paintRect(x + cover_w - bw, y, bw, cover_h, bc)
-
-        if show_bar then
-            local inner_w = math.max(0, cover_w - bw * 2)
-            local bar_x = x + bw
-            local bar_y = y + cover_h - bw - bar_h
-            canvas:paintRect(bar_x, bar_y - bw, inner_w, bw, Blitbuffer.COLOR_GRAY)
-            canvas:paintRect(bar_x, bar_y, inner_w, bar_h, Blitbuffer.COLOR_WHITE)
-            local fill_w = math.min(inner_w, math.floor(inner_w * math.min(1, prog_ratio) + 0.5))
-            if fill_w > 0 then
-                canvas:paintRect(bar_x, bar_y, fill_w, bar_h, Blitbuffer.COLOR_BLACK)
-            end
-        end
-
-        local m = GRID_LAYOUT.badge_margin
-        if fmt_badge then
-            fmt_badge:paintTo(canvas, x + m, y + m)
-        end
-        if count_badge then
-            count_badge:paintTo(canvas, x + cover_w - cnt_w - m, y + m)
-        end
-        if status_badge then
-            status_badge:paintTo(canvas, x + cover_w - st_w - m, y + cover_h - st_h - m - bar_h)
-        end
-    end
-
-    local title_face = pickTitleFace(title_text, text_width, GRID_LAYOUT.text_height)
-    local title_widget = TextBoxWidget:new{
-        text = title_text,
-        face = title_face,
-        width = text_width,
-        height = GRID_LAYOUT.text_height,
-        alignment = "center",
-        bold = true,
-    }
-
-    self[1] = FrameContainer:new{
-        width = self.width,
-        height = self.height,
-        padding = GRID_LAYOUT.padding,
-        margin = 0,
-        bordersize = 0,
-        background = Blitbuffer.COLOR_WHITE,
-        CenterContainer:new{
-            dimen = Geom:new{
-                w = self.width - (GRID_LAYOUT.padding * 2),
-                h = self.height - (GRID_LAYOUT.padding * 2),
-            },
-            VerticalGroup:new{
-                align = "center",
-                cover_widget,
-                VerticalSpan:new{ width = GRID_LAYOUT.cover_text_gap },
-                title_widget,
+    self[1] = CenterContainer:new{
+        dimen = self.dimen:copy(),
+        VerticalGroup:new{
+            align = "center",
+            self.cover,
+            VerticalSpan:new{ width = GRID.cover_text_gap },
+            TopContainer:new{
+                dimen = Geom:new{ w = text_w, h = title_h },
+                TextBoxWidget:new{
+                    text = entry.title or entry.text or _("Untitled"),
+                    face = Font:getFace("cfont", GRID_TITLE_SIZE),
+                    width = text_w,
+                    height = title_h,
+                    height_adjust = true,
+                    height_overflow_show_ellipsis = true,
+                    alignment = "center",
+                    bold = true,
+                },
             },
         },
     }
 end
 
-function LibraryGridItem:onTapSelect()
-    if self.menu and self.menu.onMenuSelect then
-        self.menu:onMenuSelect(self.entry)
-        return true
+local LibraryListItem = LibraryItem:extend{}
+
+function LibraryListItem:build(entry)
+    local inner_h = self.height - 2 * LIST.padding_v - LIST.delimiter_h
+    local row = { align = "center", HorizontalSpan:new{ width = LIST.padding_h } }
+    local text_w = self.width - 2 * LIST.padding_h
+    if not entry.no_cover then
+        local cover_w = math.floor(inner_h * 0.68)
+        self.cover = CoverBox:new{ entry = entry, width = cover_w, height = inner_h, compact = true }
+        row[#row + 1] = self.cover
+        row[#row + 1] = HorizontalSpan:new{ width = LIST.cover_text_gap }
+        text_w = text_w - cover_w - LIST.cover_text_gap
     end
-    return false
-end
 
-function LibraryGridItem:onHoldSelect()
-    if self.menu and self.menu.onMenuHold then
-        self.menu:onMenuHold(self.entry)
-        return true
-    end
-    return false
-end
-
---------------------------------------------------------------------------------
--- List Row Widget
---------------------------------------------------------------------------------
-local LibraryListItem = InputContainer:extend{
-    entry = nil,
-    width = nil,
-    height = nil,
-    menu = nil,
-}
-
-function LibraryListItem:init()
-    self.dimen = Geom:new{ w = self.width, h = self.height }
-    self.ges_events = {
-        TapSelect = { GestureRange:new{ ges = "tap", range = self.dimen } },
-        HoldSelect = { GestureRange:new{ ges = "hold", range = self.dimen } },
+    local text_col = {
+        align = "left",
+        TextWidget:new{
+            text = entry.title or entry.text or _("Untitled"),
+            face = Font:getFace("cfont", 20),
+            bold = true,
+            max_width = text_w,
+        },
     }
-
-    local entry = self.entry or {}
-    local title_text = entry.title or entry.text or _("Untitled")
-    local subtitle_text = entry.subtitle or ""
-    local show_cover = entry.no_cover ~= true
-
-    local inner_h = math.max(24, self.height - (LIST_LAYOUT.padding_v * 2) - LIST_LAYOUT.delimiter_h)
-    local cover_w = show_cover and math.floor(inner_h * 2 / 3) or 0
-    local text_w = math.max(
-        60,
-        self.width - (LIST_LAYOUT.padding_h * 2) - (show_cover and (cover_w + LIST_LAYOUT.cover_text_gap) or 0)
-    )
-
-    local row_parts = { align = "center" }
-    if show_cover then
-        local cover_path = entry.cover_path
-        if not cover_path and not entry._cover_attempted and type(entry.resolve_cover) == "function" then
-            entry._cover_attempted = true
-            local ok_cov, resolved = pcall(entry.resolve_cover)
-            if ok_cov and type(resolved) == "string" and resolved ~= "" then
-                cover_path = resolved
-                entry.cover_path = resolved
-            end
-        end
-        local cw
-        if cover_path then
-            local ok_img, img = pcall(ImageWidget.new, ImageWidget, {
-                file = cover_path,
-                width = cover_w,
-                height = inner_h,
-                scale_factor = 0,
-                alpha = true,
-            })
-            if ok_img and img then
-                cw = img
-            end
-        end
-        if not cw then
-            cw = buildCoverPlaceholder(cover_w, inner_h, entry.format_badge)
-        end
-        row_parts[#row_parts + 1] = cw
-        row_parts[#row_parts + 1] = HorizontalSpan:new{ width = LIST_LAYOUT.cover_text_gap }
-    end
-
-    local text_col = { align = "left" }
-    text_col[#text_col + 1] = TextWidget:new{
-        text = title_text,
-        face = Font:getFace("smallinfofont", 18),
-        bold = true,
-        max_width = text_w,
-    }
-    if subtitle_text ~= "" then
-        text_col[#text_col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(3) }
+    if entry.subtitle and entry.subtitle ~= "" then
+        text_col[#text_col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(2) }
         text_col[#text_col + 1] = TextWidget:new{
-            text = subtitle_text,
-            face = Font:getFace("smallinfofont", 14),
-            fgcolor = Blitbuffer.COLOR_DARK_GRAY or Blitbuffer.COLOR_BLACK,
+            text = entry.subtitle,
+            face = Font:getFace("cfont", 16),
             max_width = text_w,
         }
     end
-
-    local prog_ratio = tonumber(entry.progress_ratio) or 0
-    if prog_ratio > 0 then
-        local bar_w = math.min(text_w, Screen:scaleBySize(180))
-        local bar_h = math.max(4, Screen:scaleBySize(5))
-        local fill_w = math.max(2, math.floor(bar_w * math.min(1, prog_ratio) + 0.5))
-        text_col[#text_col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(4) }
-        local bar_box = FrameContainer:new{
-            bordersize = 1,
-            padding = 0,
-            margin = 0,
-            background = Blitbuffer.COLOR_WHITE,
-            dimen = Geom:new{ w = bar_w, h = bar_h },
-            HorizontalGroup:new{
-                FrameContainer:new{
-                    bordersize = 0,
-                    padding = 0,
-                    margin = 0,
-                    background = Blitbuffer.COLOR_BLACK,
-                    dimen = Geom:new{ w = fill_w, h = bar_h },
-                    HorizontalSpan:new{ width = fill_w },
-                },
-            },
+    local ratio = tonumber(entry.progress_ratio) or 0
+    if ratio > 0 and ratio < 1 then
+        text_col[#text_col + 1] = VerticalSpan:new{ width = Screen:scaleBySize(6) }
+        text_col[#text_col + 1] = ProgressWidget:new{
+            width = math.min(text_w, Screen:scaleBySize(240)),
+            height = Screen:scaleBySize(9),
+            percentage = ratio,
+            margin_h = 0,
+            margin_v = 0,
+            radius = 0,
+            bordersize = math.max(1, Screen:scaleBySize(1)),
+            bgcolor = Blitbuffer.COLOR_WHITE,
+            fillcolor = Blitbuffer.COLOR_BLACK,
         }
-        text_col[#text_col + 1] = bar_box
     end
-
-    row_parts[#row_parts + 1] = VerticalGroup:new(text_col)
+    row[#row + 1] = VerticalGroup:new(text_col)
 
     self[1] = VerticalGroup:new{
         align = "left",
-        FrameContainer:new{
-            width = self.width,
-            height = self.height - LIST_LAYOUT.delimiter_h,
-            padding_top = LIST_LAYOUT.padding_v,
-            padding_bottom = LIST_LAYOUT.padding_v,
-            padding_left = LIST_LAYOUT.padding_h,
-            padding_right = LIST_LAYOUT.padding_h,
-            margin = 0,
-            bordersize = 0,
-            background = Blitbuffer.COLOR_WHITE,
-            HorizontalGroup:new(row_parts),
+        LeftContainer:new{
+            dimen = Geom:new{ w = self.width, h = self.height - LIST.delimiter_h },
+            HorizontalGroup:new(row),
         },
         LineWidget:new{
-            dimen = Geom:new{ w = self.width, h = LIST_LAYOUT.delimiter_h },
-            background = Blitbuffer.COLOR_LIGHT_GRAY or Blitbuffer.COLOR_GRAY,
+            dimen = Geom:new{ w = self.width, h = LIST.delimiter_h },
+            background = Blitbuffer.COLOR_GRAY,
         },
     }
-end
-
-function LibraryListItem:onTapSelect()
-    if self.menu and self.menu.onMenuSelect then
-        self.menu:onMenuSelect(self.entry)
-        return true
-    end
-    return false
-end
-
-function LibraryListItem:onHoldSelect()
-    if self.menu and self.menu.onMenuHold then
-        self.menu:onMenuHold(self.entry)
-        return true
-    end
-    return false
 end
 
 --------------------------------------------------------------------------------
 -- Unified LibraryGridMenu (supports Grid + List + Top Banner)
 --------------------------------------------------------------------------------
+-- Entries: title, subtitle, format_badge, count_badge, status_badge, progress_ratio, no_cover,
+--   peek_cover() -> path | nil, pending      cached covers only, called while painting
+--   resolve_cover() -> path | nil            may extract, called from the cover job
+--   callback(entry), hold_callback(entry)
 local LibraryGridMenu = Menu:extend{
     view_mode = "grid", -- "grid" | "list"
     columns = 3,
-    grid_rows = 3,
+    grid_rows = 2,
     list_rows = 7,
+    start_page = nil,
     top_banner_builder = nil,
-    empty_message = nil,
+    empty_state = nil,     -- function() -> { text = , buttons = { { text, callback } } }
+    on_search = nil,       -- adds a search button to the title bar
+    on_covers_done = nil,  -- after the last missing cover of a page
+    on_closed = nil,
+    dithered = true,       -- full refreshes use the color waveform (Kaleido 3)
+    is_borderless = true,
+    is_popout = false,
+    covers_fullscreen = true,
 }
 
-function LibraryGridMenu:_recalculateDimen()
-    local available_width = self.inner_dimen.w
-    local available_height = self.inner_dimen.h
+function LibraryGridMenu:init()
+    self:_cancelCoverJob()
+    if self.item_group then self.item_group:free() end -- init() runs again after a screen rotation
+    self.start_page = self.start_page or self.page
+    self.width, self.height = Screen:getWidth(), Screen:getHeight()
+    if not self.no_title then self.custom_title_bar = self:_buildTitleBar() end
+    if self.start_page and self.start_page > 1 and #self.item_table > 0 then
+        self.item_table.current = math.min(#self.item_table, (self.start_page - 1) * self:_itemsPerPage() + 1)
+    end
+    self.start_page = nil
+    Menu.init(self)
+    self.item_table.current = nil
+end
 
-    if not self.is_borderless then available_height = available_height - 2 end
+function LibraryGridMenu:_buildTitleBar()
+    local bar = TitleBar:new{
+        width = self.width,
+        fullscreen = "true",
+        align = "center",
+        title = self.title or "",
+        -- With this option TitleBar rebuilds itself on setTitle(), which would drop the search button
+        title_shrink_font_to_fit = not self.on_search,
+        subtitle = self.subtitle,
+        left_icon = self.title_bar_left_icon,
+        left_icon_tap_callback = function() self:onLeftButtonTap() end,
+        close_callback = function() self:onClose() end,
+        show_parent = self,
+    }
+    if self.on_search and bar.right_button then
+        -- The close button has a wide padding on its left, to be easier to hit. Give that room to search.
+        local close = bar.right_button
+        close.padding_left = close.padding_right
+        close:update()
+        local search = IconButton:new{
+            icon = "appbar.search",
+            width = close.width,
+            height = close.height,
+            padding = close.padding,
+            padding_left = Screen:scaleBySize(14),
+            padding_right = Screen:scaleBySize(14),
+            padding_bottom = close.padding_bottom,
+            callback = self.on_search,
+            show_parent = self,
+        }
+        search.overlap_offset = { self.width - close:getSize().w - search:getSize().w, 0 }
+        table.insert(bar, search)
+        self.search_button = search
+    end
+    return bar
+end
+
+function LibraryGridMenu:_columnCount()
+    return self.view_mode == "grid" and self.columns or 1
+end
+
+function LibraryGridMenu:_rowCount()
+    return self.view_mode == "grid" and self.grid_rows or self.list_rows
+end
+
+function LibraryGridMenu:_itemsPerPage()
+    return self:_rowCount() * self:_columnCount()
+end
+
+function LibraryGridMenu:_recalculateDimen()
+    local available_height = self.inner_dimen.h
     if not self.no_title and self.title_bar then
-        available_height = available_height - self.title_bar.dimen.h
+        available_height = available_height - self.title_bar:getSize().h
     end
     if self.page_info then
         available_height = available_height - self.page_info:getSize().h
     end
-
-    self._active_banner = nil
-    if type(self.top_banner_builder) == "function" then
-        self._active_banner = self.top_banner_builder(available_width)
-        if self._active_banner then
-            available_height = available_height - self._active_banner:getSize().h
-        end
+    if self._active_banner then self._active_banner:free() end
+    self._active_banner = self.top_banner_builder and self.top_banner_builder(self.inner_dimen.w) or nil
+    if self._active_banner then
+        available_height = available_height - self._active_banner:getSize().h
     end
 
-    local is_grid = self.view_mode == "grid"
-    local rows_per_page = is_grid and (self.grid_rows or 3) or (self.list_rows or 7)
-    local cols = is_grid and (self.columns or 3) or 1
-
-    self.item_height = math.max(40, math.floor(available_height / rows_per_page))
-    self.perpage = rows_per_page
-
-    local logical_per_page = rows_per_page * cols
-    self.page_num = math.max(1, math.ceil(math.max(1, #self.item_table) / logical_per_page))
-    if self.page > self.page_num then
-        self.page = self.page_num
-    end
-
-    self.item_width = available_width
+    self.perpage = self:_rowCount()
+    self.available_height = available_height
+    self.item_width = self.inner_dimen.w
+    self.item_height = math.max(40, math.floor(available_height / self.perpage))
     self.item_dimen = Geom:new{ x = 0, y = 0, w = self.item_width, h = self.item_height }
+    self.page_num = math.max(1, math.ceil(#self.item_table / self:_itemsPerPage()))
+    self.page = math.max(1, math.min(self.page, self.page_num))
 end
 
 function LibraryGridMenu:getPageNumber(item_number)
-    local is_grid = self.view_mode == "grid"
-    local cols = is_grid and (self.columns or 3) or 1
-    local per_page = math.max(1, (self.perpage or 1) * cols)
-    local idx = math.max(1, tonumber(item_number) or 1)
-    return math.ceil(idx / per_page)
+    return math.max(1, math.ceil((tonumber(item_number) or 1) / self:_itemsPerPage()))
+end
+
+function LibraryGridMenu:_buildEmptyState()
+    local state = self.empty_state and self.empty_state() or {}
+    local width = math.floor(self.item_width * 0.8)
+    local group = VerticalGroup:new{
+        align = "center",
+        TextBoxWidget:new{
+            text = state.text or _("There is nothing in this section yet."),
+            face = Font:getFace("cfont", 20),
+            width = width,
+            alignment = "center",
+        },
+    }
+    for __, spec in ipairs(state.buttons or {}) do
+        table.insert(group, VerticalSpan:new{ width = Screen:scaleBySize(14) })
+        table.insert(group, Button:new{
+            text = spec.text,
+            width = math.floor(width * 0.8),
+            padding = Screen:scaleBySize(10),
+            bordersize = Screen:scaleBySize(2),
+            radius = 0,
+            show_parent = self.show_parent,
+            callback = spec.callback,
+        })
+    end
+    return CenterContainer:new{
+        dimen = Geom:new{ w = self.item_width, h = math.max(80, self.available_height) },
+        group,
+    }
 end
 
 function LibraryGridMenu:updateItems(select_number)
+    self:_cancelCoverJob()
+    local old_dimen = self.dimen and self.dimen:copy()
     self.layout = {}
     self.item_group:clear()
-
-    local old_dimen = self.dimen and self.dimen:copy()
-    if self.content_group then self.content_group:resetLayout() end
+    self.page_info:resetLayout()
+    self.return_button:resetLayout()
+    self.content_group:resetLayout()
     self:_recalculateDimen()
-
-    if self.page_info then self.page_info:resetLayout() end
-    if self.return_button then self.return_button:resetLayout() end
 
     if self._active_banner then
         table.insert(self.item_group, self._active_banner)
     end
 
-    local is_grid = self.view_mode == "grid"
-    local cols = is_grid and (self.columns or 3) or 1
-    local logical_per_page = self.perpage * cols
-    local idx_offset = (self.page - 1) * logical_per_page
-
+    local tiles = {}
     if #self.item_table == 0 then
-        local empty_h = math.max(80, self.item_height * self.perpage)
-        table.insert(self.item_group, CenterContainer:new{
-            dimen = Geom:new{ w = self.item_width, h = empty_h },
-            TextBoxWidget:new{
-                text = self.empty_message or _("No items match the current filter."),
-                face = Font:getFace("cfont", 18),
-                width = math.floor(self.item_width * 0.8),
-                alignment = "center",
-            },
-        })
-    elseif is_grid then
+        table.insert(self.item_group, self:_buildEmptyState())
+    else
+        local cols = self:_columnCount()
+        local ItemClass = self.view_mode == "grid" and LibraryGridItem or LibraryListItem
         local col_w = math.floor(self.item_width / cols)
+        local offset = (self.page - 1) * self:_itemsPerPage()
         for row = 1, self.perpage do
-            local row_elements = { align = "center" }
-            local layout_row = {}
+            local row_group, row_layout = { align = "top" }, {}
             for col = 1, cols do
-                local entry_idx = idx_offset + (row - 1) * cols + col
-                local entry = self.item_table[entry_idx]
+                local entry = self.item_table[offset + (row - 1) * cols + col]
                 if entry then
-                    local grid_item = LibraryGridItem:new{
-                        entry = entry,
-                        width = col_w,
-                        height = self.item_height,
-                        menu = self,
+                    local tile = ItemClass:new{
+                        entry = entry, width = col_w, height = self.item_height, menu = self,
                     }
-                    row_elements[#row_elements + 1] = grid_item
-                    layout_row[#layout_row + 1] = grid_item
+                    row_group[#row_group + 1] = tile
+                    row_layout[#row_layout + 1] = tile
+                    tiles[#tiles + 1] = tile
                 else
-                    row_elements[#row_elements + 1] = HorizontalSpan:new{ width = col_w }
+                    row_group[#row_group + 1] = HorizontalSpan:new{ width = col_w }
                 end
             end
-            table.insert(self.item_group, HorizontalGroup:new(row_elements))
-            if #layout_row > 0 then
-                self.layout[#self.layout + 1] = layout_row
-            end
-        end
-    else
-        for row = 1, self.perpage do
-            local entry_idx = idx_offset + row
-            local entry = self.item_table[entry_idx]
-            if entry then
-                local list_item = LibraryListItem:new{
-                    entry = entry,
-                    width = self.item_width,
-                    height = self.item_height,
-                    menu = self,
-                }
-                table.insert(self.item_group, list_item)
-                self.layout[#self.layout + 1] = { list_item }
-            end
+            if #row_layout == 0 then break end
+            table.insert(self.item_group, HorizontalGroup:new(row_group))
+            self.layout[#self.layout + 1] = row_layout
         end
     end
 
     self:updatePageInfo(select_number)
+    self.page_info:resetLayout() -- it was measured above with the previous text
     UIManager:setDirty(self.show_parent, function()
-        local refresh_dimen = old_dimen and old_dimen:combine(self.dimen) or self.dimen
-        return "ui", refresh_dimen
+        return "ui", old_dimen and old_dimen:combine(self.dimen) or self.dimen, self.dithered
     end)
+    self:_startCoverJob(tiles)
+end
+
+--------------------------------------------------------------------------------
+-- Cover job: one extraction per tick, so taps and page turns are always handled in between
+--------------------------------------------------------------------------------
+function LibraryGridMenu:_cancelCoverJob()
+    if self._cover_step then
+        UIManager:unschedule(self._cover_step)
+        self._cover_step = nil
+        if self.on_covers_done then self.on_covers_done() end
+    end
+end
+
+function LibraryGridMenu:_startCoverJob(tiles)
+    local queue = {}
+    for __, tile in ipairs(tiles) do
+        if tile.cover and tile.entry.cover_pending and tile.entry.resolve_cover then
+            queue[#queue + 1] = tile
+        end
+    end
+    if #queue == 0 then return end
+
+    local pos = 1
+    local function step()
+        if self._cover_step ~= step then return end
+        -- Do not compete with a dialog, the keyboard or the series view on top of this menu
+        if UIManager.getTopmostVisibleWidget and UIManager:getTopmostVisibleWidget() ~= self then
+            UIManager:scheduleIn(COVER_PAUSED_DELAY, step)
+            return
+        end
+        local tile = queue[pos]
+        pos = pos + 1
+        tile.entry.cover_pending = false
+        local ok, path = pcall(tile.entry.resolve_cover)
+        if ok and path then
+            tile.entry.cover_path = path
+            tile.cover:reload()
+            UIManager:setDirty(self.show_parent, function()
+                return "ui", tile.cover.dimen, self.dithered
+            end)
+        end
+        if queue[pos] then
+            UIManager:scheduleIn(COVER_NEXT_DELAY, step)
+        else
+            self:_cancelCoverJob()
+        end
+    end
+    self._cover_step = step
+    UIManager:scheduleIn(COVER_FIRST_DELAY, step)
 end
 
 function LibraryGridMenu:onMenuSelect(item)
     if item and item.callback then
         item.callback(item)
     end
+    return true
 end
 
 function LibraryGridMenu:onMenuHold(item)
     if item and item.hold_callback then
         item.hold_callback(item)
     end
+    return true
+end
+
+function LibraryGridMenu:onCloseWidget()
+    self:_cancelCoverJob()
+    self.item_group:free()
+    if self.on_closed then self.on_closed() end
+    Menu.onCloseWidget(self)
 end
 
 return LibraryGridMenu

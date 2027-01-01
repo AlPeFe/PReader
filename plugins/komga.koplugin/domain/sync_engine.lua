@@ -3,6 +3,8 @@
 -- Safe DocSettings binding ONLY (ZERO unsandboxed loadfile/dofile on .sdr files!).
 -- Inspired by concepts from kokomga.koplugin (MIT) and koreader-komga (AGPL-3.0).
 
+local CacheStore = require("storage/cache_store")
+
 local SyncEngine = {}
 SyncEngine.__index = SyncEngine
 
@@ -58,8 +60,10 @@ function SyncEngine:isOnline()
         return self.is_online_fn() == true
     end
     local ok, NetworkMgr = pcall(require, "ui/network/manager")
-    if ok and NetworkMgr and NetworkMgr.isOnline then
-        return NetworkMgr:isOnline() == true
+    if ok and type(NetworkMgr) == "table" then
+        -- A LAN server needs a network link, not Internet: isOnline() resolves a public DNS name.
+        if NetworkMgr.isConnected then return NetworkMgr:isConnected() == true end
+        if NetworkMgr.isOnline then return NetworkMgr:isOnline() == true end
     end
     return true
 end
@@ -212,7 +216,9 @@ function SyncEngine:pullProgress(book_id, current_page, opts)
         return nil, "offline"
     end
 
-    local rp, err = self.client:getReadProgress(book_id)
+    -- opts.quick: one short attempt, for a pull nobody asked for.
+    local client = opts.quick and self.client.quick and self.client:quick() or self.client
+    local rp, err = client:getReadProgress(book_id)
     if err then
         return nil, err
     end
@@ -223,10 +229,33 @@ function SyncEngine:pullProgress(book_id, current_page, opts)
     local remote_page = tonumber(rp.page) or 1
     local local_page = tonumber(current_page) or 1
     local completed = rp.completed == true
+    local remote_ts = CacheStore.parseTimestamp(rp.readDate)
 
+    -- An older position on the server must never replace newer reading done on this device.
+    local local_newer = false
     if self.cache then
-        self.cache:updateBookProgress(book_id, remote_page, completed)
-        self.cache:flush()
+        local unsynced = self.cache:getDirtyProgressFor(book_id)
+        local entry = self.cache:getBook(book_id)
+        if unsynced then
+            local_newer = (tonumber(unsynced.updated_at) or 0) >= remote_ts
+        elseif entry and remote_ts > 0 then
+            local_newer = (tonumber(entry.progress_at) or 0) > remote_ts
+        end
+        if not local_newer then
+            self.cache:updateBookProgress(book_id, remote_page, completed, remote_ts > 0 and remote_ts or nil)
+            self.cache:clearDirtyProgress(book_id)
+            self.cache:flush()
+        end
+    end
+    if local_newer and not opts.manual then
+        return {
+            action = "noop",
+            synced = false,
+            local_newer = true,
+            remote_page = remote_page,
+            local_page = local_page,
+            completed = completed,
+        }
     end
 
     if remote_page == local_page then
@@ -240,6 +269,7 @@ function SyncEngine:pullProgress(book_id, current_page, opts)
         remote_page = remote_page,
         local_page = local_page,
         remote_ahead = remote_page > local_page,
+        local_newer = local_newer,
         completed = completed,
     }
 end
@@ -257,6 +287,14 @@ function SyncEngine:pushProgress(book_id, page, total_pages, opts)
     if completed == nil then
         completed = (tot_pages > 0 and cur_page >= tot_pages) or false
     end
+    -- Leafing through a finished chapter must not turn it back into "in progress" on the server.
+    -- Only "Mark as unread" does that.
+    if not completed and self.cache then
+        local known = self.cache:getBook(book_id)
+        if known and known.completed == true then
+            return true, "already_completed"
+        end
+    end
 
     if self.cache then
         self.cache:updateBookProgress(book_id, cur_page, completed)
@@ -272,7 +310,10 @@ function SyncEngine:pushProgress(book_id, page, total_pages, opts)
         return false, "queued_offline"
     end
 
-    local ok, err = self.client:patchReadProgress(book_id, cur_page, completed)
+    -- opts.quick: one short attempt while the reader is waiting. If it fails it stays queued for later.
+    local client = self.client
+    if opts.quick and client.quick then client = client:quick() end
+    local ok, err = client:patchReadProgress(book_id, cur_page, completed)
     if ok then
         if self.cache then
             self.cache:clearDirtyProgress(book_id)

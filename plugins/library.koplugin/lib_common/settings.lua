@@ -39,15 +39,33 @@ Settings.BOOK_EXTENSIONS = {
     prc = true,
 }
 
+-- Loose text/office files: never picked up from the home-folder fallback, where they are
+-- almost always notes, licences or web pages rather than books.
+Settings.LOOSE_TEXT_EXTENSIONS = {
+    txt = true,
+    rtf = true,
+    doc = true,
+    docx = true,
+    html = true,
+    htm = true,
+}
+
+-- Preselected while the user has not touched the folder list (only those that exist on disk).
+Settings.DEFAULT_FOLDERS = {
+    { path = "/mnt/onboard/Libros", kind = "books", label = "Libros" },
+    { path = "/mnt/onboard/Manga", kind = "manga", label = "Manga" },
+}
+
 Settings.DEFAULTS = {
     -- Multi-folder sources: array of { path = "/mnt/onboard/Manga", kind = "auto"|"books"|"manga", label = "Manga" }
     folders = {},
+    folders_customized = false,  -- true once the user edits the list (an emptied list then stays empty)
 
     -- Startup & UI layout (tuned for Kobo Clara Colour 1072x1448)
     open_on_startup = false,
     view_mode = "grid",          -- "grid" | "list"
     grid_columns = 3,
-    grid_rows = 3,
+    grid_rows = 2,
     list_rows = 7,
     default_tab = "all",         -- "all" | "books" | "manga" | "reading" | "unread" | "completed"
     default_sort = "recent",     -- "recent" | "title" | "progress" | "added"
@@ -68,6 +86,12 @@ local function deepCopy(val)
         copy[k] = deepCopy(v)
     end
     return copy
+end
+
+local function isDirectory(path)
+    local ok, lfs = pcall(require, "libs/libkoreader-lfs")
+    if not ok or not lfs then return false end
+    return lfs.attributes(path, "mode") == "directory"
 end
 
 local function copyDefaults()
@@ -189,7 +213,7 @@ function Settings:set(key, value)
     if key == "grid_columns" then
         value = math.max(2, math.min(5, math.floor(tonumber(value) or 3)))
     elseif key == "grid_rows" then
-        value = math.max(2, math.min(5, math.floor(tonumber(value) or 3)))
+        value = math.max(2, math.min(5, math.floor(tonumber(value) or 2)))
     elseif key == "list_rows" then
         value = math.max(4, math.min(12, math.floor(tonumber(value) or 7)))
     elseif key == "cover_cache_max_mb" then
@@ -228,15 +252,54 @@ function Settings:save()
     return true
 end
 
+-- The library opens on startup when either this plugin or KOReader's own "Start with" says so.
+local function startsWithLibrary()
+    return type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function"
+        and G_reader_settings:readSetting("start_with") == "library"
+end
+
+function Settings:opensOnStartup()
+    return self:get("open_on_startup") == true or startsWithLibrary()
+end
+
+function Settings:setOpensOnStartup(enabled)
+    self:set("open_on_startup", enabled == true)
+    if not enabled and startsWithLibrary() then
+        G_reader_settings:saveSetting("start_with", "filemanager")
+    end
+end
+
 function Settings:getFolders()
     return deepCopy(self.data.folders or {})
 end
 
--- Returns configured folders, or falls back to KOReader home_dir (auto mode) if none configured yet.
-function Settings:getEffectiveFolders()
+-- Default Libros/Manga folders that exist on this device. Without one for books they say nothing about
+-- where the books are (Komga creates Manga on its first download): the home folder is used then.
+function Settings:getDefaultFolders()
+    local out, has_books = {}, false
+    for _, def in ipairs(Settings.DEFAULT_FOLDERS) do
+        if isDirectory(def.path) then
+            out[#out + 1] = sanitizeFolderEntry(def)
+            has_books = has_books or def.kind ~= "manga"
+        end
+    end
+    return has_books and out or {}
+end
+
+-- Folders to list in the folder manager: the configured ones, or the preselected defaults.
+function Settings:getVisibleFolders()
     local configured = self:getFolders()
-    if #configured > 0 then
-        return configured, false
+    if #configured > 0 or self:get("folders_customized") == true then
+        return configured
+    end
+    return self:getDefaultFolders()
+end
+
+-- Folders to scan. Second result is true when nothing is configured and we fell back to home_dir.
+function Settings:getEffectiveFolders()
+    local visible = self:getVisibleFolders()
+    if #visible > 0 or self:get("folders_customized") == true then
+        return visible, false
     end
     local fallback_dir
     if type(G_reader_settings) == "table" and type(G_reader_settings.readSetting) == "function" then
@@ -251,10 +314,17 @@ function Settings:getEffectiveFolders()
     if type(fallback_dir) == "string" and fallback_dir ~= "" then
         local sf = sanitizeFolderEntry({ path = fallback_dir, kind = "auto" })
         if sf then
+            sf.skip_loose_text = true
             return { sf }, true
         end
     end
     return {}, true
+end
+
+-- Store an edited folder list, so the preselected defaults stop applying.
+function Settings:_saveFolders(folders)
+    self:set("folders", folders)
+    self:set("folders_customized", true)
 end
 
 function Settings:addFolder(path, kind, label)
@@ -262,7 +332,7 @@ function Settings:addFolder(path, kind, label)
     if not sf then
         return false, "invalid folder path"
     end
-    local folders = self:getFolders()
+    local folders = self:getVisibleFolders()
     local updated = false
     for i, existing in ipairs(folders) do
         if existing.path == sf.path then
@@ -274,7 +344,7 @@ function Settings:addFolder(path, kind, label)
     if not updated then
         folders[#folders + 1] = sf
     end
-    self:set("folders", folders)
+    self:_saveFolders(folders)
     return true, sf
 end
 
@@ -285,11 +355,11 @@ function Settings:updateFolderKind(path, kind)
     local norm = PathUtil.normalizePath(path)
     if not norm then return false, "invalid folder path" end
     if norm ~= "/" then norm = norm:gsub("/+$", "") end
-    local folders = self:getFolders()
+    local folders = self:getVisibleFolders()
     for _, existing in ipairs(folders) do
         if existing.path == norm then
             existing.kind = kind
-            self:set("folders", folders)
+            self:_saveFolders(folders)
             return true, existing
         end
     end
@@ -300,7 +370,7 @@ function Settings:removeFolder(path)
     local norm = PathUtil.normalizePath(path)
     if not norm then return false, "invalid folder path" end
     if norm ~= "/" then norm = norm:gsub("/+$", "") end
-    local folders = self:getFolders()
+    local folders = self:getVisibleFolders()
     local kept = {}
     local removed = false
     for _, existing in ipairs(folders) do
@@ -311,7 +381,7 @@ function Settings:removeFolder(path)
         end
     end
     if removed then
-        self:set("folders", kept)
+        self:_saveFolders(kept)
         return true
     end
     return false, "folder not found"
